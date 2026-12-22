@@ -1,0 +1,80 @@
+name: Publish F7005MV3 firmware release
+
+on:
+  workflow_run:
+    workflows: ['F7005MV3 - ZWRT + Momo + reF1nd']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful build run ID
+        required: true
+        default: '51090359888'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish.yml'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id || '51090359888' }}
+    steps:
+      - name: Verify completed build
+        id: build
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > run.json
+          jq -e --arg repo "$GH_REPO" '.status == "completed" and .conclusion == "success" and .head_branch == "main" and .head_repository.full_name == $repo and (.path | startswith(".github/workflows/build.yml"))' run.json
+          src=$(jq -er '.head_sha' run.json)
+          [[ "$src" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$src" >> "$GITHUB_OUTPUT"
+
+      - name: Download already-built firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: F7005MV3-ZWRT-Momo
+          path: firmware
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Verify and publish
+        env:
+          SOURCE_SHA: ${{ steps.build.outputs.sha }}
+        run: |
+          cd firmware
+          sha256sum -c SHA256SUMS
+          shopt -s nullglob
+          images=(*zte_f7005mv3*sysupgrade.bin)
+          ram=(*zte_f7005mv3*initramfs.itb)
+          test "${#images[@]}" -eq 1 && test -s "${images[0]}"
+          test "${#ram[@]}" -eq 1 && test -s "${ram[0]}"
+          version=$(jq -er '.version' refind-release.json)
+          tag="F7005MV3-$RUN_ID"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists"
+            exit 0
+          fi
+          cat > /tmp/release-notes.md <<EOF
+          ZTE ZXHN F7005MV3 (China Mobile) — ZWRT + Momo
+
+          - Sing-box core: $version (ARM64 musl)
+          - Includes LuCI online core update and rollback
+          - Preserves ZWRT PON and NPU defaults
+          - No additional themes
+
+          Build: https://github.com/$GH_REPO/actions/runs/$RUN_ID
+
+          First installation: follow the upstream F7005MV3 flashing guide and test initramfs before writing flash.
+          This is a CI-verified build, not a hardware-tested release.
+          EOF
+          gh release create "$tag" ./* --target "$SOURCE_SHA" --title "F7005MV3 - ZWRT + Momo $version" --notes-file /tmp/release-notes.md --latest
