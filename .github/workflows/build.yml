@@ -1,4 +1,4 @@
-name: F7005MV3 - ZWRT + Momo
+name: F7005MV3 - ZWRT + Momo + reF1nd
 
 on:
   workflow_dispatch:
@@ -6,19 +6,25 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/build.yml'
+      - 'Scripts/**'
 
 permissions:
   contents: read
 
 concurrency:
   group: f7005mv3-build
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
+      - name: Checkout CI configuration
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Free runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
@@ -30,7 +36,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential bc binutils bison flex g++-multilib gcc-multilib \
-            gawk gettext git clang llvm lld ccache cmake cpio curl \
+            gawk gettext git clang llvm lld ccache cmake cpio curl jq \
             device-tree-compiler file libelf-dev libncurses-dev libssl-dev \
             libz-dev libfuse-dev libbpf-dev libdw-dev libclang-dev dwarves \
             libgmp-dev libmpc-dev libmpfr-dev libtool pkgconf patch perl \
@@ -53,7 +59,7 @@ jobs:
           ./scripts/feeds install -a
           ./scripts/feeds install -p momo momo luci-app-momo
           git -C feeds/momo rev-parse HEAD | tee ../momo-source.txt
-          grep '^PKG_VERSION:=' feeds/packages/net/sing-box/Makefile | tee ../sing-box-version.txt
+          grep '^PKG_VERSION:=' feeds/packages/net/sing-box/Makefile | tee ../sing-box-feed-version.txt
 
       - name: Configure device and verify dependencies
         working-directory: zwrt
@@ -66,15 +72,19 @@ jobs:
           CONFIG_PACKAGE_luci-app-momo=y
           CONFIG_PACKAGE_luci-i18n-momo-zh-cn=y
           CONFIG_PACKAGE_sing-box=y
+          CONFIG_PACKAGE_jq=y
           EOF
           make defconfig
           grep -Fx 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y' .config
-          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box firewall4 ip-full kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-dummy kmod-zte-npu kmod-zte-fnoffload kmod-npu-tun kmod-zte-direct-ge kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon zte-core ppp-mod-pppoe; do
+          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box jq firewall4 ip-full kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-dummy kmod-zte-npu kmod-zte-fnoffload kmod-npu-tun kmod-zte-direct-ge kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon zte-core ppp-mod-pppoe; do
             grep -Fx "CONFIG_PACKAGE_$p=y" .config || { echo "Missing required package: $p"; exit 1; }
           done
           grep -Fx 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' .config
           cp .config ../firmware.config
           df -h
+
+      - name: Install latest verified ARM64 musl reF1nd and updater
+        run: bash Scripts/Refind-Install.sh zwrt
 
       - name: Fetch package sources
         working-directory: zwrt
@@ -101,11 +111,23 @@ jobs:
           for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box kmod-zte-npu kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon; do
             grep -E "^${p}([[:space:]]|$)" "${manifests[0]}"
           done
+          # Verify the actual squashfs binary, not the feed package manifest version.
+          root_entry=$(tar -tf "${images[0]}" | grep -E '(^|/)root$')
+          test -n "$root_entry"
+          rootfs=$(mktemp)
+          trap 'rm -f "$rootfs"' EXIT
+          tar -xOf "${images[0]}" "$root_entry" > "$rootfs"
+          expected=$(jq -er '.binary_sha256' "$GITHUB_WORKSPACE/refind-release.json")
+          actual=$(unsquashfs -cat "$rootfs" usr/bin/sing-box | sha256sum | cut -d ' ' -f 1)
+          test "$expected" = "$actual"
+          for f in usr/libexec/momo-refind usr/libexec/momo-refind-download usr/libexec/rpcd/momo.refind usr/share/luci/menu.d/luci-app-momo-refind.json usr/share/rpcd/acl.d/luci-app-momo-refind.json www/luci-static/resources/view/momo/refind.js; do
+            unsquashfs -cat "$rootfs" "$f" | cmp - "$GITHUB_WORKSPACE/Scripts/refind/root/$f"
+          done
           mkdir -p "$GITHUB_WORKSPACE/firmware"
           cp "${images[0]}" "${ram[0]}" "${manifests[0]}" "$GITHUB_WORKSPACE/firmware/"
           cd "$GITHUB_WORKSPACE/firmware"
           sha256sum *.bin *.itb > SHA256SUMS
-          cp ../firmware.config ../zwrt-source.txt ../momo-source.txt ../sing-box-version.txt .
+          cp ../firmware.config ../zwrt-source.txt ../momo-source.txt ../sing-box-version.txt ../sing-box-feed-version.txt ../refind-release.json .
 
       - name: Upload F7005MV3 firmware
         uses: actions/upload-artifact@v4
@@ -126,5 +148,7 @@ jobs:
             zwrt-source.txt
             momo-source.txt
             sing-box-version.txt
+            sing-box-feed-version.txt
+            refind-release.json
           if-no-files-found: ignore
           retention-days: 7
