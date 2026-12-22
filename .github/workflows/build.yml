@@ -1,0 +1,130 @@
+name: F7005MV3 - ZWRT + Momo
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f7005mv3-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc binutils bison flex g++-multilib gcc-multilib \
+            gawk gettext git clang llvm lld ccache cmake cpio curl \
+            device-tree-compiler file libelf-dev libncurses-dev libssl-dev \
+            libz-dev libfuse-dev libbpf-dev libdw-dev libclang-dev dwarves \
+            libgmp-dev libmpc-dev libmpfr-dev libtool pkgconf patch perl \
+            python3 python3-dev python3-docutils python3-pyelftools \
+            python3-setuptools python3-packaging python3-ply ninja-build \
+            rsync unzip wget xz-utils zlib1g-dev zstd swig qemu-utils \
+            autoconf automake autopoint intltool texinfo squashfs-tools
+
+      - name: Clone upstream ZWRT next
+        run: |
+          git clone --depth=1 --branch next https://github.com/fxfall/ZWRT.git zwrt
+          git -C zwrt rev-parse HEAD | tee zwrt-source.txt
+          grep -q '^TARGET_DEVICES += zte_f7005mv3$' zwrt/target/linux/zte/image/pon-onus.mk
+
+      - name: Add only official Momo feed
+        working-directory: zwrt
+        run: |
+          printf '\nsrc-git momo https://github.com/nikkinikki-org/OpenWrt-momo.git;main\n' >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          ./scripts/feeds install -p momo momo luci-app-momo
+          git -C feeds/momo rev-parse HEAD | tee ../momo-source.txt
+          grep '^PKG_VERSION:=' feeds/packages/net/sing-box/Makefile | tee ../sing-box-version.txt
+
+      - name: Configure device and verify dependencies
+        working-directory: zwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y
+          CONFIG_PACKAGE_momo=y
+          CONFIG_PACKAGE_luci-app-momo=y
+          CONFIG_PACKAGE_luci-i18n-momo-zh-cn=y
+          CONFIG_PACKAGE_sing-box=y
+          EOF
+          make defconfig
+          grep -Fx 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y' .config
+          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box firewall4 ip-full kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-dummy kmod-zte-npu kmod-zte-fnoffload kmod-npu-tun kmod-zte-direct-ge kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon zte-core ppp-mod-pppoe; do
+            grep -Fx "CONFIG_PACKAGE_$p=y" .config || { echo "Missing required package: $p"; exit 1; }
+          done
+          grep -Fx 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' .config
+          cp .config ../firmware.config
+          df -h
+
+      - name: Fetch package sources
+        working-directory: zwrt
+        run: make download -j$(nproc)
+
+      - name: Compile firmware
+        working-directory: zwrt
+        run: |
+          make -j$(nproc) V=s > ../build.log 2>&1 || {
+            tail -n 150 ../build.log
+            make -j1 V=s 2>&1 | tee ../build-serial.log
+          }
+
+      - name: Verify firmware and package manifest
+        working-directory: zwrt/bin/targets/zte/zx279133
+        run: |
+          shopt -s nullglob
+          images=(*zte_f7005mv3*sysupgrade.bin)
+          ram=(*zte_f7005mv3*initramfs.itb)
+          manifests=(*zte_f7005mv3*.manifest)
+          test "${#images[@]}" -eq 1 && test -s "${images[0]}"
+          test "${#ram[@]}" -eq 1 && test -s "${ram[0]}"
+          test "${#manifests[@]}" -eq 1
+          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box kmod-zte-npu kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon; do
+            grep -E "^${p}([[:space:]]|$)" "${manifests[0]}"
+          done
+          mkdir -p "$GITHUB_WORKSPACE/firmware"
+          cp "${images[0]}" "${ram[0]}" "${manifests[0]}" "$GITHUB_WORKSPACE/firmware/"
+          cd "$GITHUB_WORKSPACE/firmware"
+          sha256sum *.bin *.itb > SHA256SUMS
+          cp ../firmware.config ../zwrt-source.txt ../momo-source.txt ../sing-box-version.txt .
+
+      - name: Upload F7005MV3 firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: F7005MV3-ZWRT-Momo
+          path: firmware/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs and configuration
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics
+          path: |
+            build*.log
+            firmware.config
+            zwrt-source.txt
+            momo-source.txt
+            sing-box-version.txt
+          if-no-files-found: ignore
+          retention-days: 7
