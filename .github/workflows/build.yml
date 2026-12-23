@@ -19,6 +19,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 4G
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
     steps:
       - name: Checkout CI configuration
         uses: actions/checkout@v4
@@ -50,6 +54,20 @@ jobs:
           git clone --depth=1 --branch next https://github.com/fxfall/ZWRT.git zwrt
           git -C zwrt rev-parse HEAD | tee zwrt-source.txt
           grep -q '^TARGET_DEVICES += zte_f7005mv3$' zwrt/target/linux/zte/image/pon-onus.mk
+          # Use a monotonic CI revision, even when the upstream commit is unchanged.
+          revision="r$((1000000 + GITHUB_RUN_NUMBER * 1000 + GITHUB_RUN_ATTEMPT))-${GITHUB_SHA:0:12}"
+          printf '%s\n' "$revision" | tee zwrt/version firmware-revision.txt
+          test "$(cd zwrt && ./scripts/getver.sh)" = "$revision"
+
+      - name: Restore ccache and source download caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-f7005mv3-ccache-dl-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            zwrt-f7005mv3-ccache-dl-v1-
 
       - name: Add only official Momo feed
         working-directory: zwrt
@@ -73,10 +91,19 @@ jobs:
           CONFIG_PACKAGE_luci-i18n-momo-zh-cn=y
           CONFIG_PACKAGE_sing-box=y
           CONFIG_PACKAGE_jq=y
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          CONFIG_PACKAGE_luci-app-fwupdate=y
+          CONFIG_PACKAGE_luci-i18n-fwupdate-zh-cn=y
           EOF
+          # Set the default OTA repository, never the upstream plugin's unrelated default.
+          sed -i "s|option repo '.*'|option repo 'bianyi888/F7005MV3-CI'|" package/utils/fwupdate/files/fwupdate.config
+          grep -F "option repo 'bianyi888/F7005MV3-CI'" package/utils/fwupdate/files/fwupdate.config
           make defconfig
+          grep -Fx 'CONFIG_DEVEL=y' .config
+          grep -Fx 'CONFIG_CCACHE=y' .config
           grep -Fx 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y' .config
-          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box jq firewall4 ip-full kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-dummy kmod-zte-npu kmod-zte-fnoffload kmod-npu-tun kmod-zte-direct-ge kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon zte-core ppp-mod-pppoe; do
+          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box jq fwupdate luci-app-fwupdate luci-i18n-fwupdate-zh-cn firewall4 ip-full kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-dummy kmod-zte-npu kmod-zte-fnoffload kmod-npu-tun kmod-zte-direct-ge kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon zte-core ppp-mod-pppoe; do
             grep -Fx "CONFIG_PACKAGE_$p=y" .config || { echo "Missing required package: $p"; exit 1; }
           done
           grep -Fx 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y' .config
@@ -93,10 +120,13 @@ jobs:
       - name: Compile firmware
         working-directory: zwrt
         run: |
+          export CCACHE_DIR="$PWD/.ccache"
+          ccache -z
           make -j$(nproc) V=s > ../build.log 2>&1 || {
             tail -n 150 ../build.log
             make -j1 V=s 2>&1 | tee ../build-serial.log
           }
+          ccache -s | tee ../ccache-stats.txt
 
       - name: Verify firmware and package manifest
         working-directory: zwrt/bin/targets/zte/zx279133
@@ -108,7 +138,7 @@ jobs:
           test "${#images[@]}" -eq 1 && test -s "${images[0]}"
           test "${#ram[@]}" -eq 1 && test -s "${ram[0]}"
           test "${#manifests[@]}" -eq 1
-          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box kmod-zte-npu kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon; do
+          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box fwupdate luci-app-fwupdate luci-i18n-fwupdate-zh-cn kmod-zte-npu kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon; do
             grep -E "^${p}([[:space:]]|$)" "${manifests[0]}"
           done
           # Verify the actual squashfs binary, not the feed package manifest version.
@@ -123,11 +153,17 @@ jobs:
           for f in usr/libexec/momo-refind usr/libexec/momo-refind-download usr/libexec/rpcd/momo.refind usr/share/luci/menu.d/luci-app-momo-refind.json usr/share/rpcd/acl.d/luci-app-momo-refind.json www/luci-static/resources/view/momo/refind.js; do
             unsquashfs -cat "$rootfs" "$f" | cmp - "$GITHUB_WORKSPACE/Scripts/refind/root/$f"
           done
+          revision=$(cat "$GITHUB_WORKSPACE/firmware-revision.txt")
+          [[ "$revision" =~ ^r[0-9]+-[0-9a-f]+$ ]]
+          unsquashfs -cat "$rootfs" etc/openwrt_release | grep -Fx "DISTRIB_REVISION='$revision'"
+          unsquashfs -cat "$rootfs" etc/config/fwupdate | grep -F "option repo 'bianyi888/F7005MV3-CI'"
           mkdir -p "$GITHUB_WORKSPACE/firmware"
-          cp "${images[0]}" "${ram[0]}" "${manifests[0]}" "$GITHUB_WORKSPACE/firmware/"
+          # Upstream fwupdate recognizes only names ending in -r<number>-<hash>.bin.
+          cp "${images[0]}" "$GITHUB_WORKSPACE/firmware/${images[0]%.bin}-$revision.bin"
+          cp "${ram[0]}" "${manifests[0]}" "$GITHUB_WORKSPACE/firmware/"
           cd "$GITHUB_WORKSPACE/firmware"
           sha256sum *.bin *.itb > SHA256SUMS
-          cp ../firmware.config ../zwrt-source.txt ../momo-source.txt ../sing-box-version.txt ../sing-box-feed-version.txt ../refind-release.json .
+          cp ../firmware.config ../zwrt-source.txt ../momo-source.txt ../sing-box-version.txt ../sing-box-feed-version.txt ../refind-release.json ../firmware-revision.txt .
 
       - name: Upload F7005MV3 firmware
         uses: actions/upload-artifact@v4
@@ -150,5 +186,7 @@ jobs:
             sing-box-version.txt
             sing-box-feed-version.txt
             refind-release.json
+            firmware-revision.txt
+            ccache-stats.txt
           if-no-files-found: ignore
           retention-days: 7

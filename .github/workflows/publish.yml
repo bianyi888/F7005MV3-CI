@@ -11,10 +11,6 @@ on:
         description: Successful build run ID
         required: true
         default: '51090359888'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/publish.yml'
 
 permissions:
   contents: write
@@ -54,11 +50,18 @@ jobs:
           cd firmware
           sha256sum -c SHA256SUMS
           shopt -s nullglob
-          images=(*zte_f7005mv3*sysupgrade.bin)
+          images=(*zte_f7005mv3*sysupgrade*.bin)
           ram=(*zte_f7005mv3*initramfs.itb)
           test "${#images[@]}" -eq 1 && test -s "${images[0]}"
           test "${#ram[@]}" -eq 1 && test -s "${ram[0]}"
           version=$(jq -er '.version' refind-release.json)
+          ota_note='Original build (manual upgrade only)'
+          if [ -f firmware-revision.txt ]; then
+            revision=$(cat firmware-revision.txt)
+            [[ "$revision" =~ ^r[0-9]+-[0-9a-f]+$ ]]
+            [[ "${images[0]}" == *-"$revision".bin ]]
+            ota_note="Firmware OTA revision: $revision; update via LuCI System → Firmware Update"
+          fi
           tag="F7005MV3-$RUN_ID"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag already exists"
@@ -69,6 +72,7 @@ jobs:
 
           - Sing-box core: $version (ARM64 musl)
           - Includes LuCI online core update and rollback
+          - $ota_note
           - Preserves ZWRT PON and NPU defaults
           - No additional themes
 
