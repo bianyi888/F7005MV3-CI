@@ -1,0 +1,65 @@
+name: Clean failed and cancelled firmware runs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cleanup-unsuccessful.yml']
+  schedule:
+    - cron: '37 3 * * *'
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: firmware-run-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ACTIVE: '[".github/workflows/build-stock.yml",".github/workflows/build-stock-momo.yml",".github/workflows/publish-stock.yml"]'
+      RETIRED: '[".github/workflows/build.yml",".github/workflows/publish.yml"]'
+    steps:
+      - name: Delete only obsolete failed or cancelled runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Unresolved failures of active workflows are retained for diagnosis.
+          for state in success failure cancelled; do
+            gh api --paginate "repos/$GH_REPO/actions/runs?branch=main&status=$state&per_page=100" |
+              jq -s '[.[].workflow_runs[]]' > "$state.json"
+          done
+          jq -s 'add' failure.json cancelled.json > candidates.json
+          cutoff=$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          jq -r --arg repo "$GH_REPO" --arg cutoff "$cutoff" \
+            --argjson active "$ACTIVE" --argjson retired "$RETIRED" \
+            --slurpfile successes success.json '
+            def path: .path | split("@")[0];
+            .[] | select(.status == "completed" and .head_branch == "main" and .head_repository.full_name == $repo)
+            | . as $r | ($r | path) as $p
+            | select(($retired | index($p)) != null or
+                (($active | index($p)) != null and
+                  (($r.conclusion == "cancelled" and $r.updated_at < $cutoff) or
+                  any($successes[0][]; .workflow_id == $r.workflow_id and .run_number > $r.run_number and .head_repository.full_name == $repo))))
+            | .id
+          ' candidates.json | sort -u > delete-ids.txt
+          while IFS= read -r id; do
+            [[ "$id" =~ ^[0-9]+$ ]] || continue
+            # Check again immediately before deleting; never touch running/successful runs.
+            gh api "repos/$GH_REPO/actions/runs/$id" > current.json
+            if jq -e --arg repo "$GH_REPO" --argjson active "$ACTIVE" --argjson retired "$RETIRED" '
+              (.path | split("@")[0]) as $p |
+              .status == "completed" and (.conclusion == "failure" or .conclusion == "cancelled")
+              and .head_branch == "main" and .head_repository.full_name == $repo
+              and ((($active | index($p)) != null) or (($retired | index($p)) != null))
+            ' current.json > /dev/null; then
+              gh api --method DELETE "repos/$GH_REPO/actions/runs/$id"
+              echo "Deleted unsuccessful run $id"
+            fi
+          done < delete-ids.txt
