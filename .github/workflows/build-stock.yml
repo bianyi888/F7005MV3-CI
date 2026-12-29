@@ -81,6 +81,58 @@ jobs:
           ./scripts/getver.sh | tee ../firmware-revision.txt
           git diff --exit-code HEAD --
 
+      - name: Preinstall latest stable official sing-box (ARM64 musl)
+        working-directory: zwrt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          fetch() {
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --connect-timeout 15 --max-time 300 --retry 2 "$1" -o "$2"
+          }
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            --connect-timeout 15 --max-time 60 --retry 2 \
+            https://api.github.com/repos/SagerNet/sing-box/releases/latest -o "$work/release.json"
+          jq -e '.draft == false and .prerelease == false' "$work/release.json" >/dev/null
+          version=$(jq -er '.tag_name' "$work/release.json")
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          name="sing-box-${version#v}-linux-arm64-musl.tar.gz"
+          jq -e --arg name "$name" '[.assets[] | select(.name == $name)] | length == 1' "$work/release.json" >/dev/null
+          jq --arg name "$name" '.assets[] | select(.name == $name)' "$work/release.json" > "$work/asset.json"
+          url=$(jq -er '.browser_download_url' "$work/asset.json")
+          [[ "$url" == "https://github.com/SagerNet/sing-box/releases/download/$version/$name" ]]
+          digest=$(jq -er '.digest' "$work/asset.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          fetch "$url" "$work/core.tar.gz"
+          printf '%s  %s\n' "${digest#sha256:}" "$work/core.tar.gz" | sha256sum -c -
+          tar -tzf "$work/core.tar.gz" > "$work/members"
+          member=$(grep -E '^([A-Za-z0-9._+-]+/)?sing-box$' "$work/members")
+          test "$(printf '%s\n' "$member" | wc -l)" -eq 1
+          tar -xzOf "$work/core.tar.gz" "$member" > "$work/sing-box"
+          test -s "$work/sing-box"
+          readelf -h "$work/sing-box" | grep 'Machine:.*AArch64'
+          readelf -l "$work/sing-box" > "$work/elf-program"
+          if grep -q 'Requesting program interpreter' "$work/elf-program"; then
+            grep -q 'Requesting program interpreter: /lib/ld-musl-aarch64.so.1' "$work/elf-program"
+          fi
+          test ! -e files/usr/bin/sing-box
+          test ! -e files/etc/config/prism
+          install -Dm755 "$work/sing-box" files/usr/bin/sing-box
+          # Keep every upstream UCI option unchanged except the selected core type.
+          install -Dm644 package/fxfall/luci-app-prism/root/etc/config/prism files/etc/config/prism
+          sed -i "s/option core_type 'mihomo'/option core_type 'singbox'/" files/etc/config/prism
+          grep -E "^[[:space:]]*option core_type 'singbox'$" files/etc/config/prism
+          binary_sha=$(sha256sum "$work/sing-box" | cut -d ' ' -f 1)
+          jq -n --arg version "$version" --arg asset "$name" --arg digest "$digest" --arg binary_sha256 "$binary_sha" \
+            '{source:"SagerNet/sing-box",version:$version,arch:"arm64",asset:$asset,digest:$digest,binary_sha256:$binary_sha256}' > ../sing-box-release.json
+          printf '%s\n' "$version" | tee ../sing-box-version.txt
+          # The image overlay is untracked; no upstream source is patched.
+          git diff --exit-code HEAD --
+
       - name: Download package sources
         working-directory: zwrt
         run: make download -j$(nproc)
@@ -108,11 +160,21 @@ jobs:
           for p in luci-app-prism kmod-zte-npu kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon; do
             grep -E "^${p}([[:space:]]|$)" "${manifests[0]}"
           done
+          # Validate the actual flashed rootfs, not only the selected package list.
+          root_entry=$(tar -tf "${images[0]}" | grep -E '(^|/)root$')
+          test -n "$root_entry"
+          rootfs=$(mktemp)
+          trap 'rm -f "$rootfs"' EXIT
+          tar -xOf "${images[0]}" "$root_entry" > "$rootfs"
+          expected=$(jq -er '.binary_sha256' "$GITHUB_WORKSPACE/sing-box-release.json")
+          actual=$(unsquashfs -cat "$rootfs" usr/bin/sing-box | sha256sum | cut -d ' ' -f 1)
+          test "$expected" = "$actual"
+          unsquashfs -cat "$rootfs" etc/config/prism | cmp - "$GITHUB_WORKSPACE/zwrt/files/etc/config/prism"
           mkdir -p "$GITHUB_WORKSPACE/stock-firmware"
           cp "${images[0]}" "${ram[0]}" "${manifests[0]}" "$GITHUB_WORKSPACE/stock-firmware/"
           cd "$GITHUB_WORKSPACE/stock-firmware"
           sha256sum *.bin *.itb > SHA256SUMS
-          cp ../firmware.config ../zwrt-source.txt ../feed-revisions.txt ../firmware-revision.txt .
+          cp ../firmware.config ../zwrt-source.txt ../feed-revisions.txt ../firmware-revision.txt ../sing-box-release.json ../sing-box-version.txt .
 
       - name: Upload stock ZWRT firmware
         uses: actions/upload-artifact@v4
@@ -133,6 +195,8 @@ jobs:
             zwrt-source.txt
             feed-revisions.txt
             firmware-revision.txt
+            sing-box-release.json
+            sing-box-version.txt
           if-no-files-found: ignore
           retention-days: 7
 
