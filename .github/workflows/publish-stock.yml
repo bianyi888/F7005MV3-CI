@@ -12,6 +12,10 @@ on:
       run_id:
         description: Successful stock Prism or Momo build run ID
         required: true
+      permission_test:
+        description: Verify release creation using a temporary draft, then delete the draft
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -28,6 +32,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+      PERMISSION_TEST: ${{ inputs.permission_test || false }}
     steps:
       - name: Validate successful build and identify variant
         id: source
@@ -108,6 +113,23 @@ jobs:
         run: |
           set -euo pipefail
           cd firmware
+          if [[ "$PERMISSION_TEST" == "true" ]]; then
+            check_tag="ci-publish-check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            if gh release view "$check_tag" >/dev/null 2>&1; then
+              echo "Unexpected pre-existing test tag"; exit 1
+            fi
+            gh release create "$check_tag" plugins.txt --target main --draft --latest=false \
+              --title "CI release permission check" --notes "Temporary automated verification; not a firmware release."
+            trap 'gh release delete "$check_tag" --yes || true' EXIT
+            gh release view "$check_tag" --json isDraft,assets | jq -e '.isDraft and any(.assets[]; .name == "plugins.txt")'
+            gh release delete "$check_tag" --yes
+            trap - EXIT
+            if gh api "repos/$GH_REPO/git/ref/tags/$check_tag" >/dev/null 2>&1; then
+              gh api --method DELETE "repos/$GH_REPO/git/refs/tags/$check_tag"
+            fi
+            echo "Release creation and attachment upload verified."
+            exit 0
+          fi
           tag="F7005MV3-ZWRT-$VARIANT-$RUN_ID"
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag already exists."
@@ -120,6 +142,8 @@ jobs:
             printf -- '- ZWRT next source: %s\n' "$upstream"
             printf -- '- Firmware revision: %s\n' "$revision"
             printf -- '- Official sing-box: %s (ARM64 musl)\n' "$CORE_VERSION"
+            printf -- '- CI build commit: %s\n' "$SOURCE_SHA"
+            printf -- '- Release tag targets the CI repository default branch; firmware source and original build are recorded above/below.\n'
             printf -- '- Build: https://github.com/%s/actions/runs/%s\n\n' "$GH_REPO" "$RUN_ID"
             echo '## Included plugins / 内置插件'
             echo
@@ -131,6 +155,6 @@ jobs:
             echo 'CI-verified firmware; not hardware-tested. Test the initramfs before flashing.'
           } > /tmp/release-notes.md
           # Separate variants; do not replace the repository's existing latest/OTA release.
-          gh release create "$tag" ./* --target "$SOURCE_SHA" \
+          gh release create "$tag" ./* --target main \
             --title "F7005MV3 - ZWRT + $VARIANT ($CORE_VERSION)" \
             --notes-file /tmp/release-notes.md --latest=false
