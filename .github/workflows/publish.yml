@@ -63,12 +63,16 @@ jobs:
             version=$(jq -er '.version' refind-release.json)
             core_note="Legacy reF1nd $version (ARM64 musl)"
           fi
-          ota_note='Original build (manual upgrade only)'
+          upgrade_note='Manual upgrade via LuCI or sysupgrade'
           if [ -f firmware-revision.txt ]; then
             revision=$(cat firmware-revision.txt)
             [[ "$revision" =~ ^r[0-9]+-[0-9a-f]+$ ]]
             [[ "${images[0]}" == *-"$revision".bin ]]
-            ota_note="Firmware OTA revision: $revision; update via LuCI System → Firmware Update"
+            if [ -f sing-box-release.json ]; then
+              upgrade_note="Firmware revision: $revision; manual upgrade via LuCI System → Flash firmware"
+            else
+              upgrade_note="Legacy firmware revision: $revision; update options depend on that build"
+            fi
           fi
           tag="F7005MV3-$RUN_ID"
           if gh release view "$tag" >/dev/null 2>&1; then
@@ -80,7 +84,8 @@ jobs:
 
           - Sing-box core: $core_note
           - Includes LuCI online core update and rollback
-          - $ota_note
+          - $upgrade_note
+          - ZWRT device defaults plus Momo; no extra firmware updater in new builds
           - Preserves ZWRT PON and NPU defaults
           - No additional themes
 
