@@ -1,0 +1,136 @@
+name: Publish F7005MV3 Prism and Momo releases
+
+on:
+  workflow_run:
+    workflows:
+      - 'F7005MV3 - Stock ZWRT + Prism'
+      - 'F7005MV3 - Stock ZWRT + Momo'
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful stock Prism or Momo build run ID
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: f7005mv3-stock-release-${{ github.event.workflow_run.id || inputs.run_id }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+    steps:
+      - name: Validate successful build and identify variant
+        id: source
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" > run.json
+          jq -e --arg repo "$GH_REPO" '.status == "completed" and .conclusion == "success" and .head_branch == "main" and .head_repository.full_name == $repo' run.json >/dev/null
+          path=$(jq -er '.path' run.json)
+          case "$path" in
+            .github/workflows/build-stock.yml) variant=Prism; required=luci-app-prism ;;
+            .github/workflows/build-stock-momo.yml) variant=Momo; required=luci-app-momo ;;
+            *) echo "Unexpected source workflow: $path"; exit 1 ;;
+          esac
+          sha=$(jq -er '.head_sha' run.json)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          {
+            echo "variant=$variant"
+            echo "required=$required"
+            echo "artifact=F7005MV3-ZWRT-Stock-$variant"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download existing build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.artifact }}
+          path: firmware
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Verify firmware and generate installed plugin list
+        id: verify
+        env:
+          VARIANT: ${{ steps.source.outputs.variant }}
+          REQUIRED: ${{ steps.source.outputs.required }}
+        run: |
+          set -euo pipefail
+          cd firmware
+          sha256sum -c SHA256SUMS
+          shopt -s nullglob
+          images=(*zte_f7005mv3*sysupgrade.bin)
+          ram=(*zte_f7005mv3*initramfs.itb)
+          manifests=(*zte_f7005mv3*.manifest)
+          test "${#images[@]}" -eq 1 && test -s "${images[0]}"
+          test "${#ram[@]}" -eq 1 && test -s "${ram[0]}"
+          test "${#manifests[@]}" -eq 1 && test -s "${manifests[0]}"
+          grep -E "^${REQUIRED}([[:space:]]|$)" "${manifests[0]}"
+          if [ "$VARIANT" = Prism ]; then
+            ! grep -Eq '^luci-app-momo([[:space:]]|$)' "${manifests[0]}"
+          else
+            ! grep -Eq '^luci-app-prism([[:space:]]|$)' "${manifests[0]}"
+          fi
+          jq -e '.source == "SagerNet/sing-box" and .arch == "arm64"' sing-box-release.json >/dev/null
+          version=$(jq -er '.version' sing-box-release.json)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # Use the actual image manifest, not a guessed list of selected packages.
+          {
+            echo "Proxy manager: $VARIANT"
+            echo "Preinstalled official sing-box: $version (ARM64 musl)"
+            echo
+            echo "Installed LuCI applications:"
+            grep -E '^luci-app-' "${manifests[0]}" | sort
+            echo
+            echo "Additional proxy package records (if any):"
+            grep -E '^(momo|sing-box)([[:space:]]|$)' "${manifests[0]}" || true
+            echo
+            echo "The sing-box package record, if present, is the feed version; the actual embedded binary is the official version above."
+            echo "See the included .manifest for the complete package list."
+          } > plugins.txt
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Create separate Release using existing firmware
+        env:
+          VARIANT: ${{ steps.source.outputs.variant }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          CORE_VERSION: ${{ steps.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd firmware
+          tag="F7005MV3-ZWRT-$VARIANT-$RUN_ID"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+          upstream=$(cat zwrt-source.txt)
+          revision=$(cat firmware-revision.txt)
+          {
+            printf '# F7005MV3 — ZWRT + %s\n\n' "$VARIANT"
+            printf -- '- ZWRT next source: %s\n' "$upstream"
+            printf -- '- Firmware revision: %s\n' "$revision"
+            printf -- '- Official sing-box: %s (ARM64 musl)\n' "$CORE_VERSION"
+            printf -- '- Build: https://github.com/%s/actions/runs/%s\n\n' "$GH_REPO" "$RUN_ID"
+            echo '## Included plugins / 内置插件'
+            echo
+            echo '~~~text'
+            cat plugins.txt
+            echo '~~~'
+            echo
+            echo 'The full package manifest, firmware configuration, official core metadata, and SHA256SUMS are included as release assets.'
+            echo 'CI-verified firmware; not hardware-tested. Test the initramfs before flashing.'
+          } > /tmp/release-notes.md
+          # Separate variants; do not replace the repository's existing latest/OTA release.
+          gh release create "$tag" ./* --target "$SOURCE_SHA" \
+            --title "F7005MV3 - ZWRT + $VARIANT ($CORE_VERSION)" \
+            --notes-file /tmp/release-notes.md --latest=false
