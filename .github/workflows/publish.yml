@@ -85,7 +85,7 @@ jobs:
           - Sing-box core: $core_note
           - Includes LuCI online core update and rollback
           - $upgrade_note
-          - ZWRT device defaults plus Momo; no extra firmware updater in new builds
+          - ZWRT device defaults plus Momo and TTYD web terminal; no extra firmware updater in new builds
           - Preserves ZWRT PON and NPU defaults
           - No additional themes
 

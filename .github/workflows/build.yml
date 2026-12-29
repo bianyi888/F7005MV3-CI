@@ -114,9 +114,12 @@ jobs:
           CONFIG_PACKAGE_luci-i18n-momo-zh-cn=y
           CONFIG_PACKAGE_sing-box=y
           CONFIG_PACKAGE_jq=y
+          CONFIG_PACKAGE_ttyd=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_luci-i18n-ttyd-zh-cn=y
           CONFIG_DEVEL=y
           CONFIG_CCACHE=y
-          # Keep ZWRT's device defaults; the only additional app is Momo.
+          # Keep ZWRT's device defaults; only add Momo and the TTYD web terminal.
           # CONFIG_PACKAGE_fwupdate is not set
           # CONFIG_PACKAGE_luci-app-fwupdate is not set
           # CONFIG_PACKAGE_luci-i18n-fwupdate-zh-cn is not set
@@ -125,7 +128,7 @@ jobs:
           grep -Fx 'CONFIG_DEVEL=y' .config
           grep -Fx 'CONFIG_CCACHE=y' .config
           grep -Fx 'CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y' .config
-          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box jq firewall4 ip-full kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-dummy kmod-zte-npu kmod-zte-fnoffload kmod-npu-tun kmod-zte-direct-ge kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon luci-app-zte-sqm luci-app-cpufreq luci-app-firewall zte-core ppp-mod-pppoe; do
+          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box jq ttyd luci-app-ttyd luci-i18n-ttyd-zh-cn firewall4 ip-full kmod-inet-diag kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-dummy kmod-zte-npu kmod-zte-fnoffload kmod-npu-tun kmod-zte-direct-ge kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon luci-app-zte-sqm luci-app-cpufreq luci-app-firewall zte-core ppp-mod-pppoe; do
             grep -Fx "CONFIG_PACKAGE_$p=y" .config || { echo "Missing required package: $p"; exit 1; }
           done
           for p in fwupdate luci-app-fwupdate luci-i18n-fwupdate-zh-cn; do
@@ -216,7 +219,7 @@ jobs:
           test "${#images[@]}" -eq 1 && test -s "${images[0]}"
           test "${#ram[@]}" -eq 1 && test -s "${ram[0]}"
           test "${#manifests[@]}" -eq 1
-          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box jq kmod-zte-npu kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon luci-app-zte-sqm luci-app-cpufreq luci-app-firewall; do
+          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box jq ttyd luci-app-ttyd luci-i18n-ttyd-zh-cn kmod-zte-npu kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon luci-app-zte-sqm luci-app-cpufreq luci-app-firewall; do
             grep -E "^${p}([[:space:]]|$)" "${manifests[0]}"
           done
           for p in fwupdate luci-app-fwupdate luci-i18n-fwupdate-zh-cn; do
