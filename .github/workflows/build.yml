@@ -59,8 +59,24 @@ jobs:
           printf '%s\n' "$revision" | tee zwrt/version firmware-revision.txt
           test "$(cd zwrt && ./scripts/getver.sh)" = "$revision"
 
-      - name: Restore ccache and source download caches
-        uses: actions/cache@v4
+      # ccache snapshots are immutable: restore the newest compatible snapshot,
+      # then save an updated snapshot under a unique key on each successful build.
+      - name: Restore compiler cache
+        continue-on-error: true
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/.ccache
+          key: zwrt-f7005mv3-ccache-v2-ubuntu24-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            zwrt-f7005mv3-ccache-v2-ubuntu24-${{ runner.arch }}-
+
+      # Migrate the old combined cache using its original paths and key prefix.
+      - name: Restore legacy combined cache
+        continue-on-error: true
+        id: legacy_cache
+        if: steps.ccache.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v4
         with:
           path: |
             zwrt/.ccache
@@ -77,6 +93,12 @@ jobs:
           ./scripts/feeds install -a
           ./scripts/feeds install -p momo momo luci-app-momo
           git -C feeds/momo rev-parse HEAD | tee ../momo-source.txt
+          # Fingerprint all checked-out feeds for the download cache key.
+          for feed in feeds/*; do
+            if [ -e "$feed/.git" ]; then
+              printf '%s %s\n' "$feed" "$(git -C "$feed" rev-parse HEAD)"
+            fi
+          done | tee ../feed-revisions.txt
           grep '^PKG_VERSION:=' feeds/packages/net/sing-box/Makefile | tee ../sing-box-feed-version.txt
 
       - name: Configure device and verify dependencies
@@ -113,20 +135,70 @@ jobs:
       - name: Install latest verified ARM64 musl reF1nd and updater
         run: bash Scripts/Refind-Install.sh zwrt
 
+      - name: Restore package downloads
+        continue-on-error: true
+        id: downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: zwrt/dl
+          key: zwrt-f7005mv3-dl-v2-${{ hashFiles('zwrt-source.txt', 'feed-revisions.txt', 'firmware.config', 'Scripts/**') }}
+          restore-keys: |
+            zwrt-f7005mv3-dl-v2-
+
       - name: Fetch package sources
         working-directory: zwrt
         run: make download -j$(nproc)
 
+      - name: Save package downloads
+        continue-on-error: true
+        if: steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: zwrt/dl
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
+
       - name: Compile firmware
+        id: compile
         working-directory: zwrt
         run: |
           export CCACHE_DIR="$PWD/.ccache"
+          export CCACHE_BASEDIR="$PWD"
+          mkdir -p "$CCACHE_DIR"
+          # Record restored cache size and configuration before resetting statistics.
+          ccache --show-config > ../ccache-config.txt
+          ccache -s | tee ../ccache-before.txt
           ccache -z
+          trap 'ccache -s | tee ../ccache-stats.txt || true' EXIT
           make -j$(nproc) V=s > ../build.log 2>&1 || {
             tail -n 150 ../build.log
             make -j1 V=s 2>&1 | tee ../build-serial.log
           }
-          ccache -s | tee ../ccache-stats.txt
+
+      - name: Save compiler cache
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: zwrt/.ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+      - name: Report cache performance
+        continue-on-error: true
+        if: always() && (steps.compile.outcome == 'success' || steps.compile.outcome == 'failure')
+        env:
+          CCACHE_RESTORED: ${{ steps.ccache.outputs.cache-matched-key }}
+          LEGACY_RESTORED: ${{ steps.legacy_cache.outputs.cache-matched-key }}
+          DOWNLOADS_RESTORED: ${{ steps.downloads.outputs.cache-matched-key }}
+        run: |
+          {
+            echo '## Build cache'
+            printf 'Compiler cache: %s\n\n' "${CCACHE_RESTORED:-${LEGACY_RESTORED:-not restored}}"
+            printf 'Download cache: %s\n\n' "${DOWNLOADS_RESTORED:-${LEGACY_RESTORED:-not restored}}"
+            if [ -f ccache-stats.txt ]; then
+              echo '~~~~'
+              cat ccache-stats.txt
+              echo '~~~~'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify firmware and package manifest
         working-directory: zwrt/bin/targets/zte/zx279133
@@ -188,5 +260,8 @@ jobs:
             refind-release.json
             firmware-revision.txt
             ccache-stats.txt
+            ccache-before.txt
+            ccache-config.txt
+            feed-revisions.txt
           if-no-files-found: ignore
           retention-days: 7
