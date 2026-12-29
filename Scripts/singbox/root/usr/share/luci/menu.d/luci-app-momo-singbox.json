@@ -1,0 +1,8 @@
+{
+  "admin/services/momo/singbox": {
+    "title": "官方 sing-box 内核",
+    "order": 15,
+    "action": { "type": "view", "path": "momo/singbox" },
+    "depends": { "acl": ["luci-app-momo-singbox"], "uci": {"momo": true} }
+  }
+}

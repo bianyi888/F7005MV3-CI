@@ -1,16 +1,16 @@
 #!/bin/sh
-# Download only verified reF1nd musl builds. Also used by the firmware CI.
+# Download only verified official sing-box musl builds. Also used by the firmware CI.
 set -eu
 umask 077
-REPO=reF1nd/sing-box-releases
+REPO=SagerNet/sing-box
 TAG=${1:-latest}
 ARCH=${2:?architecture required}
 DEST=${3:?destination directory required}
 case "$TAG" in *[!A-Za-z0-9.+_-]*) echo 'Invalid release tag' >&2; exit 1;; esac
 case "$ARCH" in arm64|amd64) ;; *) echo 'Unsupported architecture' >&2; exit 1;; esac
 case "$TAG" in latest) ENDPOINT=latest;;
-    v*) echo "$TAG" | grep -Eq '^v[0-9][A-Za-z0-9.+_-]*-reF1nd$' || exit 1; ENDPOINT="tags/$TAG";;
-    *) echo 'Use latest or a full v…-reF1nd release tag' >&2; exit 1;;
+    v*) echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || exit 1; ENDPOINT="tags/$TAG";;
+    *) echo 'Use latest or a full stable version tag (vX.Y.Z)' >&2; exit 1;;
 esac
 for tool in curl jq sha256sum tar; do command -v "$tool" >/dev/null || exit 1; done
 mkdir -p "$DEST"
@@ -24,7 +24,7 @@ fetch() {
 fetch "https://api.github.com/repos/$REPO/releases/$ENDPOINT" "$WORK/release.json"
 VERSION=$(jq -er '.tag_name' "$WORK/release.json")
 case "$VERSION" in *[!A-Za-z0-9.+_-]*) exit 1;; esac
-echo "$VERSION" | grep -Eq '^v[0-9][A-Za-z0-9.+_-]*-reF1nd$' || exit 1
+echo "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || exit 1
 [ "$TAG" = latest ] || [ "$TAG" = "$VERSION" ]
 jq -e '.draft == false and .prerelease == false' "$WORK/release.json" >/dev/null
 NAME="sing-box-${VERSION#v}-linux-$ARCH-musl.tar.gz"
@@ -51,7 +51,7 @@ chmod 755 "$WORK/sing-box"
 BINARY_SHA=$(sha256sum "$WORK/sing-box" | cut -d ' ' -f 1)
 jq -n --arg version "$VERSION" --arg arch "$ARCH" --arg asset "$NAME" \
     --arg digest "$DIGEST" --arg binary_sha256 "$BINARY_SHA" \
-    '{version:$version,arch:$arch,asset:$asset,digest:$digest,binary_sha256:$binary_sha256,source:"reF1nd/sing-box-releases"}' > "$WORK/release-meta.json"
+    '{version:$version,arch:$arch,asset:$asset,digest:$digest,binary_sha256:$binary_sha256,source:"SagerNet/sing-box"}' > "$WORK/release-meta.json"
 mv "$WORK/sing-box" "$DEST/sing-box"
 mv "$WORK/release-meta.json" "$DEST/release-meta.json"
 echo "Verified $VERSION ($ARCH, musl)"

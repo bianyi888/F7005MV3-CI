@@ -1,4 +1,4 @@
-name: F7005MV3 - ZWRT + Momo + reF1nd
+name: F7005MV3 - ZWRT + Momo + official sing-box
 
 on:
   workflow_dispatch:
@@ -132,8 +132,8 @@ jobs:
           cp .config ../firmware.config
           df -h
 
-      - name: Install latest verified ARM64 musl reF1nd and updater
-        run: bash Scripts/Refind-Install.sh zwrt
+      - name: Install latest verified official ARM64 musl sing-box and updater
+        run: bash Scripts/Singbox-Install.sh zwrt
 
       - name: Restore package downloads
         continue-on-error: true
@@ -219,11 +219,11 @@ jobs:
           rootfs=$(mktemp)
           trap 'rm -f "$rootfs"' EXIT
           tar -xOf "${images[0]}" "$root_entry" > "$rootfs"
-          expected=$(jq -er '.binary_sha256' "$GITHUB_WORKSPACE/refind-release.json")
+          expected=$(jq -er '.binary_sha256' "$GITHUB_WORKSPACE/sing-box-release.json")
           actual=$(unsquashfs -cat "$rootfs" usr/bin/sing-box | sha256sum | cut -d ' ' -f 1)
           test "$expected" = "$actual"
-          for f in usr/libexec/momo-refind usr/libexec/momo-refind-download usr/libexec/rpcd/momo.refind usr/share/luci/menu.d/luci-app-momo-refind.json usr/share/rpcd/acl.d/luci-app-momo-refind.json www/luci-static/resources/view/momo/refind.js; do
-            unsquashfs -cat "$rootfs" "$f" | cmp - "$GITHUB_WORKSPACE/Scripts/refind/root/$f"
+          for f in usr/libexec/momo-singbox usr/libexec/momo-singbox-download usr/libexec/rpcd/momo.singbox usr/share/luci/menu.d/luci-app-momo-singbox.json usr/share/rpcd/acl.d/luci-app-momo-singbox.json www/luci-static/resources/view/momo/singbox.js; do
+            unsquashfs -cat "$rootfs" "$f" | cmp - "$GITHUB_WORKSPACE/Scripts/singbox/root/$f"
           done
           revision=$(cat "$GITHUB_WORKSPACE/firmware-revision.txt")
           [[ "$revision" =~ ^r[0-9]+-[0-9a-f]+$ ]]
@@ -235,7 +235,7 @@ jobs:
           cp "${ram[0]}" "${manifests[0]}" "$GITHUB_WORKSPACE/firmware/"
           cd "$GITHUB_WORKSPACE/firmware"
           sha256sum *.bin *.itb > SHA256SUMS
-          cp ../firmware.config ../zwrt-source.txt ../momo-source.txt ../sing-box-version.txt ../sing-box-feed-version.txt ../refind-release.json ../firmware-revision.txt .
+          cp ../firmware.config ../zwrt-source.txt ../momo-source.txt ../sing-box-version.txt ../sing-box-feed-version.txt ../sing-box-release.json ../firmware-revision.txt .
 
       - name: Upload F7005MV3 firmware
         uses: actions/upload-artifact@v4
@@ -257,7 +257,7 @@ jobs:
             momo-source.txt
             sing-box-version.txt
             sing-box-feed-version.txt
-            refind-release.json
+            sing-box-release.json
             firmware-revision.txt
             ccache-stats.txt
             ccache-before.txt

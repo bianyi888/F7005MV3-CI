@@ -3,11 +3,11 @@
 set -eu
 umask 077
 CORE=/usr/bin/sing-box
-STATE=/etc/momo/refind-core
-LOCK=/var/lock/momo-refind
-STATUS=/var/run/momo-refind.json
-LOG=/var/log/momo-refind.log
-DOWNLOADER=/usr/libexec/momo-refind-download
+STATE=/etc/momo/singbox-core
+LOCK=/var/lock/momo-singbox
+STATUS=/var/run/momo-singbox.json
+LOG=/var/log/momo-singbox.log
+DOWNLOADER=/usr/libexec/momo-singbox-download
 RUN=/etc/momo/run
 STAGE=
 REPLACED=0
@@ -64,7 +64,7 @@ finish() {
             else
                 # Retain the rescue binary even if storage or service recovery fails.
                 # If the rename succeeded, the original is already at CORE. Otherwise retain the stage.
-                write_status error '更新失败，自动恢复未通过检查。请查看日志及 /etc/momo/refind-core/.stage.*。'
+                write_status error '更新失败，自动恢复未通过检查。请查看日志及 /etc/momo/singbox-core/.stage.*。'
                 STAGE=
             fi
         else
@@ -72,7 +72,7 @@ finish() {
         fi
     fi
     [ -z "$STAGE" ] || rm -rf "$STAGE"
-    rm -f /usr/bin/.sing-box.refind-new
+    rm -f /usr/bin/.sing-box.singbox-new
     rm -rf "$LOCK"
     exit "$result"
 }
@@ -95,7 +95,7 @@ worker() {
     FREE=$(df -Pk /usr/bin | awk 'END {print $4}')
     [ "$FREE" -gt 16384 ] || { echo 'Insufficient overlay storage.'; exit 1; }
     if [ "$1" = update ]; then
-        write_status running '正在下载并校验 reF1nd 内核……'
+        write_status running '正在下载并校验 官方 sing-box 内核……'
         "$DOWNLOADER" "$2" arm64 "$STAGE"
     else
         [ -x "$STATE/previous" ] || { echo 'No previous core available.'; exit 1; }
@@ -104,11 +104,13 @@ worker() {
     fi
     NEXT=$(version_of "$STAGE/sing-box")
     echo "Candidate: $NEXT"
-    case "$NEXT" in *sing-box*reF1nd*) ;; *) echo 'Candidate is not a reF1nd core.'; exit 1;; esac
-    if [ -f "$STAGE/release-meta.json" ]; then
-        EXPECTED=$(jq -er '.version' "$STAGE/release-meta.json")
-        [ "$NEXT" = "sing-box version ${EXPECTED#v}" ] || { echo 'Binary version does not match release metadata.'; exit 1; }
-    fi
+    [ -f "$STAGE/release-meta.json" ] || { echo 'Missing official release metadata.'; exit 1; }
+    jq -e '.source == "SagerNet/sing-box" and .arch == "arm64"' "$STAGE/release-meta.json" >/dev/null
+    EXPECTED=$(jq -er '.version' "$STAGE/release-meta.json")
+    echo "$EXPECTED" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+    [ "$NEXT" = "sing-box version ${EXPECTED#v}" ] || { echo 'Binary version does not match release metadata.'; exit 1; }
+    EXPECTED_HASH=$(jq -er '.binary_sha256' "$STAGE/release-meta.json")
+    [ "$(sha256sum "$STAGE/sing-box" | cut -d ' ' -f 1)" = "$EXPECTED_HASH" ] || { echo 'Binary hash does not match release metadata.'; exit 1; }
     echo 'Checking current momo configuration with the new core.'
     "$STAGE/sing-box" -D "$RUN" check
     if [ "$(sha256sum "$CORE" | cut -d ' ' -f 1)" = "$(sha256sum "$STAGE/sing-box" | cut -d ' ' -f 1)" ]; then
@@ -152,7 +154,7 @@ case "${1:-status}" in
     status)
         if [ -f "$LOCK/pid" ] && ! kill -0 "$(cat "$LOCK/pid")" 2>/dev/null; then
             # Never erase a potentially interrupted transaction's rescue files.
-            write_status error '上次操作被中断。请检查日志；暂存备份保留在 /etc/momo/refind-core/.stage.*。'
+            write_status error '上次操作被中断。请检查日志；暂存备份保留在 /etc/momo/singbox-core/.stage.*。'
             rm -rf "$LOCK"
         fi
         [ -f "$STATUS" ] || write_status idle '尚未执行更新。'
@@ -166,7 +168,7 @@ case "${1:-status}" in
         ACTION=${2:-}; TAG=${3:-latest}
         case "$ACTION" in update|rollback) ;; *) exit 1;; esac
         case "$TAG" in *[!A-Za-z0-9.+_-]*) exit 1;; esac
-        case "$TAG" in latest) ;; *) echo "$TAG" | grep -Eq '^v[0-9][A-Za-z0-9.+_-]*-reF1nd$' || exit 1;; esac
+        case "$TAG" in latest) ;; *) echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || exit 1;; esac
         mkdir -p /var/lock /var/run /var/log
         if ! mkdir "$LOCK" 2>/dev/null; then echo '{"accepted":false,"message":"已有更新操作在进行，请稍后再试。"}'; exit 0; fi
         write_status running '正在准备内核操作……'
