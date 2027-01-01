@@ -278,4 +278,4 @@ jobs:
             cat plugins.txt
             echo '~~~'
           } > /tmp/notes.md
-          gh release create "F7005MV3-ZWRT-Momo-ZXSEC-$GITHUB_RUN_ID" ./* --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease --latest=false --title "F7005MV3 ZWRT + Momo + ZXSEC" --notes-file /tmp/notes.md
+          gh release create "F7005MV3-ZWRT-Momo-ZXSEC-$GITHUB_RUN_ID" ./* --repo "$GH_REPO" --target "$GITHUB_SHA" --latest=true --title "F7005MV3 ZWRT + Momo + ZXSEC" --notes-file /tmp/notes.md
