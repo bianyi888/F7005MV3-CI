@@ -1,0 +1,33 @@
+name: Promote existing complete firmware to Latest
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/promote-existing-firmware.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: F7005MV3-ZWRT-Momo-ZXSEC-53143846910
+    steps:
+      - name: Promote existing Release without touching assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = bianyi888/F7005MV3-CI
+          gh api "repos/$GH_REPO/releases/tags/$TAG" > release.json
+          jq -e --arg tag "$TAG" '.tag_name == $tag and .draft == false and .id == 506580420 and any(.assets[]; .name == "zwrt-zte-zx279133-zte_f7005mv3-squashfs-sysupgrade.bin" and .size > 0) and any(.assets[]; .name == "SHA256SUMS" and .size > 0)' release.json
+          if jq -e '.prerelease == true' release.json >/dev/null; then
+            # Never demote a newer full release on a later accidental rerun.
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" | jq -s -e 'add | all(.[]; .draft or .prerelease)' >/dev/null
+            gh release edit "$TAG" --repo "$GH_REPO" --prerelease=false --latest=true
+          fi
+          gh api "repos/$GH_REPO/releases/latest" | jq -e --arg tag "$TAG" '.tag_name == $tag and .prerelease == false and .draft == false'

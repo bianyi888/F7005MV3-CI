@@ -159,11 +159,9 @@ jobs:
             echo 'The full package manifest, firmware configuration, official core metadata, and SHA256SUMS are included as release assets.'
             echo 'CI-verified firmware; not hardware-tested. Test the initramfs before flashing.'
           } > /tmp/release-notes.md
-          latest=false
-          if [[ "$VARIANT" == Momo ]]; then latest=true; fi
           gh release create "$tag" ./* --target main \
             --title "F7005MV3 - ZWRT + $VARIANT ($CORE_VERSION)" \
-            --notes-file /tmp/release-notes.md --latest="$latest"
+            --notes-file /tmp/release-notes.md --latest=true
           if [[ "$VARIANT" == Momo ]]; then
             # Delete only the explicitly identified old releases, after new assets are available.
             gh release view "$tag" --json isDraft,assets | jq -e '.isDraft == false and any(.assets[]; .name | endswith("sysupgrade.bin")) and any(.assets[]; .name | endswith("initramfs.itb"))'
