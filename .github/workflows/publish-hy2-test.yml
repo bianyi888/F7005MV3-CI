@@ -1,0 +1,32 @@
+name: Publish HY2 ZXSEC test download
+
+on:
+  push:
+    branches: ['experimental/hy2-zxsec']
+    paths: ['.github/workflows/publish-hy2-test.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  download:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Publish verified experiment as non-latest prerelease
+        run: |
+          set -euo pipefail
+          tag=hy2-zxsec-exp1
+          run=53129851961
+          sha=6b65c796a254b1fbc6331a6a9ec75b0c1ec8c9d4
+          gh api "repos/$GH_REPO/actions/runs/$run" | jq -e --arg sha "$sha" '.conclusion == "success" and .head_sha == $sha and .head_branch == "experimental/hy2-zxsec"'
+          mkdir candidate
+          gh run download "$run" --repo "$GH_REPO" -n f7005mv3-hy2-zxsec-candidate -D candidate
+          (cd candidate && sha256sum -c SHA256SUMS)
+          tar -C candidate -czf hy2-zxsec.tar.gz .
+          sha256sum hy2-zxsec.tar.gz > hy2-zxsec.tar.gz.sha256
+          gh release create "$tag" hy2-zxsec.tar.gz hy2-zxsec.tar.gz.sha256 --repo "$GH_REPO" --target "$sha" --prerelease --latest=false --title "HY2 ZXSEC experimental test core (ARM64)" --notes "Experimental test files only, not firmware. CI tests passed; physical SEC and HY2 test required. Do not overwrite the current core. Official firmware and its update channel are unaffected."
