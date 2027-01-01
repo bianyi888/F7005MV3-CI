@@ -1,0 +1,206 @@
+name: Track sing-box-zte and publish Momo ZXSEC TX core
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '45 2 * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/track-zxsec-core.yml'
+      - 'Scripts/zxsec-tracker/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zxsec-core-upstream-tracker
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
+      upstream_sha: ${{ steps.plan.outputs.upstream_sha }}
+      quic_sha: ${{ steps.plan.outputs.quic_sha }}
+    env:
+      GOTOOLCHAIN: local
+      SLIM_TAGS: with_quic,with_utls,with_clash_api,with_zxsec_slim,badlinkname,tfogo_checklinkname0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve latest non-prerelease and existing update channel
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = bianyi888/F7005MV3-CI
+          gh api repos/trouvai11e/sing-box-zte/releases/latest > upstream.json
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" | jq -s 'add' > own-releases.json
+          python3 Scripts/zxsec-tracker/plan.py upstream.json own-releases.json > plan.env
+          cat plan.env
+          . ./plan.env
+          test "$upstream_tag" != ""
+          if [ "$publish" = false ] && [ "$EVENT_NAME" = schedule ]; then
+            echo "Upstream release unchanged; skip build."
+            cat plan.env >> "$GITHUB_OUTPUT"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git clone --depth 1 --branch "$upstream_tag" https://github.com/trouvai11e/sing-box-zte.git core
+          upstream_sha=$(git -C core rev-parse HEAD)
+          if [ "$publish" = false ]; then
+            test "$upstream_sha" = "$previous_sha"
+          fi
+          quic_tag=$(awk '$1=="github.com/sagernet/quic-go" {print $2}' core/go.mod)
+          [[ "$quic_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-sing-box-mod\.[0-9]+$ ]]
+          # Do not silently override a new upstream replacement of QUIC or its SEC SDK.
+          if grep -Eq '^replace[[:space:]]+github.com/sagernet/quic-go([[:space:]]|$)' core/go.mod; then
+            echo 'Upstream already replaces QUIC. Manual compatibility review required.'
+            exit 1
+          fi
+          git clone --depth 1 --branch "$quic_tag" https://github.com/SagerNet/quic-go.git quic
+          quic_sha=$(git -C quic rev-parse HEAD)
+          go_series=$(awk '$1=="go" {split($2,v,"."); print v[1]"."v[2]".x"}' core/go.mod)
+          [[ "$go_series" =~ ^1\.[0-9]+\.x$ ]]
+          cat plan.env >> "$GITHUB_OUTPUT"
+          printf 'build=true\nupstream_sha=%s\nquic_sha=%s\nquic_tag=%s\ngo_series=%s\n' "$upstream_sha" "$quic_sha" "$quic_tag" "$go_series" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5
+        if: steps.plan.outputs.build == 'true'
+        with:
+          go-version: ${{ steps.plan.outputs.go_series }}
+          check-latest: true
+          cache: false
+      - name: Apply exact-match fail-closed TX patch
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          python3 Scripts/zxsec-tracker/patch.py core quic
+          cp Scripts/zxsec-tracker/quic_test.go quic/internal/handshake/zxsec_quic_test.go
+          gofmt -w core/third_party/go-zx279133-sec/{stats,sec_linux,sec_other}.go quic/internal/handshake/{cipher_suite,zxsec_quic_test}.go
+          (cd quic && go mod edit -require=zte/zx279133sec@v0.0.0 -replace=zte/zx279133sec=../core/third_party/go-zx279133-sec)
+          (cd core && go mod edit -replace=github.com/sagernet/quic-go=../quic)
+          git -C core diff --check
+          git -C quic diff --check
+      - name: SDK race checks, QUIC interoperability, tamper rejection and TX-only mode
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd core/third_party/go-zx279133-sec && go test -race -count=1 ./...)
+          (cd quic && go test -count=1 ./internal/handshake)
+          (cd quic && go test -race -count=1 ./internal/handshake -run '^TestZXSECQUIC')
+      - name: Momo-style profile and slim protocol registry
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd core
+          flags="$(tr '\n' ' ' < release/LDFLAGS)"
+          PRISM_VERIFY_JSON="$GITHUB_WORKSPACE/Scripts/zxsec-tracker/momo-smoke.json" go test -count=1 -tags "$SLIM_TAGS" -ldflags "-checklinkname=0 $flags" ./include -run '^TestZXSecSlim'
+      - name: Native build and isolated HY2 loopback smoke test (software fallback)
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd core
+          flags="$(tr '\n' ' ' < release/LDFLAGS)"
+          CGO_ENABLED=0 go build -trimpath -tags "$SLIM_TAGS" -ldflags "-s -w -buildid= $flags -X github.com/sagernet/sing-box/constant.Version=$VERSION" -o "$RUNNER_TEMP/sing-box-native" ./cmd/sing-box
+          "$RUNNER_TEMP/sing-box-native" version
+          python3 "$GITHUB_WORKSPACE/Scripts/zxsec-tracker/hy2-smoke.py" "$RUNNER_TEMP/sing-box-native"
+      - name: Build and package static ARM64 binary and physical self-test
+        if: steps.plan.outputs.build == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          CORE_COMMIT: ${{ steps.plan.outputs.upstream_sha }}
+          QUIC_COMMIT: ${{ steps.plan.outputs.quic_sha }}
+          UPSTREAM_TAG: ${{ steps.plan.outputs.upstream_tag }}
+          QUIC_TAG: ${{ steps.plan.outputs.quic_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p candidate
+          (cd quic && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c -o "$GITHUB_WORKSPACE/candidate/quic-zxsec-selftest" ./internal/handshake)
+          cd core
+          flags="$(tr '\n' ' ' < release/LDFLAGS)"
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -tags "$SLIM_TAGS" \
+            -ldflags "-s -w -buildid= $flags -X github.com/sagernet/sing-box/constant.Version=$VERSION" \
+            -o "$GITHUB_WORKSPACE/candidate/sing-box" ./cmd/sing-box
+          cd "$GITHUB_WORKSPACE/candidate"
+          for f in sing-box quic-zxsec-selftest; do
+            readelf -h "$f" | grep 'Machine:.*AArch64'
+            readelf -l "$f" > "$f.headers"
+            if grep -q INTERP "$f.headers"; then echo "Unexpected ELF interpreter"; exit 1; fi
+            rm "$f.headers"
+          done
+          printf 'core=%s\nquic=%s\nversion=%s\nupstream_tag=%s\nquic_tag=%s\n' "$CORE_COMMIT" "$QUIC_COMMIT" "$VERSION" "$UPSTREAM_TAG" "$QUIC_TAG" > source.txt
+          cp "$GITHUB_WORKSPACE/Scripts/zxsec-tracker/README.md" README.md
+          sha256sum sing-box quic-zxsec-selftest source.txt README.md > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.build == 'true'
+        with:
+          name: zxsec-tracked-core
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.build.outputs.tag }}
+      VERSION: ${{ needs.build.outputs.version }}
+      UPSTREAM_TAG: ${{ needs.build.outputs.upstream_tag }}
+      CORE_SHA: ${{ needs.build.outputs.upstream_sha }}
+      QUIC_SHA: ${{ needs.build.outputs.quic_sha }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zxsec-tracked-core
+          path: candidate
+      - name: Verify candidate and publish Momo compatible prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = bianyi888/F7005MV3-CI
+          [[ "$TAG" =~ ^hy2-zxsec-exp[2-9][0-9]*$|^hy2-zxsec-exp1[0-9]+$ ]]
+          (cd candidate && sha256sum -c SHA256SUMS)
+          grep -Fx "version=$VERSION" candidate/source.txt
+          grep -Fx "core=$CORE_SHA" candidate/source.txt
+          grep -Fx "quic=$QUIC_SHA" candidate/source.txt
+          grep -Fx "upstream_tag=$UPSTREAM_TAG" candidate/source.txt
+          tar -C candidate -czf hy2-zxsec.tar.gz .
+          sha256sum hy2-zxsec.tar.gz > hy2-zxsec.tar.gz.sha256
+          # Use a draft until both assets have been uploaded; fail closed on any error.
+          {
+            echo "Upstream: $UPSTREAM_TAG"
+            echo "ZXSEC_UPSTREAM_TAG=$UPSTREAM_TAG"
+            echo "ZXSEC_UPSTREAM_SHA=$CORE_SHA"
+            echo "QUIC source commit: $QUIC_SHA"
+            echo "Core: $VERSION"
+            echo "Momo compatible ARM64 channel. Default firmware mode TX hardware / RX software; ChaCha20 remains software."
+            echo "CI passed SDK, QUIC, Momo schema, loopback HY2 and static ARM64 checks. Hardware and throughput verification still require a physical F7005MV3."
+            echo "Use Momo / ZXSEC updater. This does not replace the stock firmware release."
+          } > notes.md
+          gh release create "$TAG" hy2-zxsec.tar.gz hy2-zxsec.tar.gz.sha256 --repo "$GH_REPO" --target "$GITHUB_SHA" --draft --prerelease --latest=false --title "HY2 ZXSEC TX core $VERSION (ARM64)" --notes-file notes.md
+          gh release edit "$TAG" --repo "$GH_REPO" --draft=false --prerelease --latest=false
