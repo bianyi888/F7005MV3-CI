@@ -1,4 +1,4 @@
-name: F7005MV3 - ZWRT Momo ZXSEC TX
+name: F7005MV3 - ZWRT Momo ZXSEC
 
 on:
   workflow_dispatch:
@@ -22,6 +22,12 @@ jobs:
     steps:
       - name: Checkout firmware CI and updater
         uses: actions/checkout@v4
+
+      - name: Validate ZXSEC UI and mode switching
+        run: |
+          sh -n Scripts/zxsec/root/usr/libexec/momo-zxsec
+          node --check Scripts/zxsec/root/www/luci-static/resources/view/momo/zxsec.js
+          python3 Scripts/zxsec/test-mode.py Scripts/zxsec/root/usr/libexec/momo-zxsec
 
       - name: Free runner disk space
         run: |
@@ -98,7 +104,7 @@ jobs:
           ./scripts/getver.sh | tee ../firmware-revision.txt
           git diff --exit-code HEAD --
 
-      - name: Download verified TX-only experimental core and integrate Momo
+      - name: Download verified experimental core with selectable QUIC modes and integrate Momo
         working-directory: zwrt
         run: |
           set -euo pipefail
@@ -137,7 +143,7 @@ jobs:
               raise SystemExit("Momo env injection anchor changed; stop for review")
           extra = """
           	local zxsec_mode
-          	zxsec_mode="$(cat /etc/momo/zxsec-mode 2>/dev/null || printf tx)"
+          	zxsec_mode="$(cat /etc/momo/zxsec-mode 2>/dev/null || printf 1)"
           	case "$zxsec_mode" in 0|1|tx) ;; *) zxsec_mode=0;; esac
           	procd_append_param env SINGBOX_QUIC_ZXSEC="$zxsec_mode"
           	procd_append_param env SINGBOX_NO_DIRECT_OFFLOAD=1
@@ -145,7 +151,7 @@ jobs:
           p.write_text(text.replace(anchor, anchor + extra, 1))
           PY
           sh -n files/etc/init.d/momo
-          grep -Fx 'tx' files/etc/momo/zxsec-mode
+          grep -Fx '1' files/etc/momo/zxsec-mode
           git diff --exit-code HEAD --
 
       - name: Download package sources
@@ -189,19 +195,19 @@ jobs:
           done
           unsquashfs -cat "$rootfs" etc/momo/zxsec-core/current.json | cmp - "$GITHUB_WORKSPACE/sing-box-release.json"
           unsquashfs -cat "$rootfs" etc/init.d/momo | cmp - "$GITHUB_WORKSPACE/zwrt/files/etc/init.d/momo"
-          unsquashfs -cat "$rootfs" etc/momo/zxsec-mode | grep -Fx tx
+          unsquashfs -cat "$rootfs" etc/momo/zxsec-mode | grep -Fx 1
           if unsquashfs -ls "$rootfs" | grep -Eq "momo-refind|momo-official"; then echo "Unexpected legacy updater"; exit 1; fi
           mkdir -p "$GITHUB_WORKSPACE/stock-firmware"
           cp "${images[0]}" "${ram[0]}" "${manifests[0]}" "$GITHUB_WORKSPACE/stock-firmware/"
           cd "$GITHUB_WORKSPACE/stock-firmware"
-          printf "%s\n" "ZXSEC TX updater and Momo init verified in rootfs" > zxsec-updater.txt
+          printf "%s\n" "ZXSEC updater, mode switch and Momo init verified in rootfs" > zxsec-updater.txt
           sha256sum *.bin *.itb > SHA256SUMS
           cp ../firmware.config ../zwrt-source.txt ../feed-revisions.txt ../firmware-revision.txt ../momo-source.txt ../sing-box-feed-version.txt ../sing-box-release.json ../sing-box-version.txt .
 
       - name: Upload stock ZWRT firmware
         uses: actions/upload-artifact@v4
         with:
-          name: F7005MV3-ZWRT-Momo-ZXSEC-TX
+          name: F7005MV3-ZWRT-Momo-ZXSEC
           path: stock-firmware/
           if-no-files-found: error
           retention-days: 30
@@ -238,7 +244,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: F7005MV3-ZWRT-Momo-ZXSEC-TX
+          name: F7005MV3-ZWRT-Momo-ZXSEC
           path: firmware
       - name: Verify and publish independent experimental firmware
         run: |
@@ -248,23 +254,23 @@ jobs:
           manifest=$(find . -maxdepth 1 -name '*zte_f7005mv3*.manifest')
           test -f "$manifest"
           grep -E '^luci-app-momo([[:space:]]|$)' "$manifest"
-          grep -Fx 'ZXSEC TX updater and Momo init verified in rootfs' zxsec-updater.txt
+          grep -Fx 'ZXSEC updater, mode switch and Momo init verified in rootfs' zxsec-updater.txt
           {
             echo "ZXSEC core: $(cat sing-box-version.txt)"
-            echo "Default QUIC mode: TX SEC, RX software"
+            echo "Default QUIC mode: TX SEC, RX SEC (AES-GCM when available)"
             echo "Installed LuCI applications:"
             grep -E '^luci-app-' "$manifest" | sort
             echo "Core package record is the feed version; actual core verified separately."
           } > plugins.txt
           {
-            echo '# F7005MV3 ZWRT + Momo + ZXSEC TX'
+            echo '# F7005MV3 ZWRT + Momo + ZXSEC'
             echo
             echo "ZWRT source: $(cat zwrt-source.txt)"
             echo "Firmware revision: $(cat firmware-revision.txt)"
             echo "Core: $(cat sing-box-version.txt)"
-            echo '默认 TX 硬件加密 / RX 软件解密，保留原生 PON、NPU、SEC 驱动，未强制启用 Direct-TUN。'
+            echo '默认 TX / RX 双向 ZXSEC 硬件加解密，保留原生 PON、NPU、SEC 驱动，未强制启用 Direct-TUN。'
             echo '服务 → Momo → ZXSEC 内核升级；独立专用更新源、SHA256、配置检查、失败回退。'
-            echo '可通过 /etc/momo/zxsec-mode 设置 tx、0 或 1 后重启 Momo。'
+            echo '服务 → Momo → ZXSEC 内核升级：可直接选择双向硬件（1）、仅 TX 硬件（tx）、全软件（0）；保存并重启 Momo，启动异常时恢复原模式。'
             echo '实验固件：CI 通过不代表 ZWRT 真机已验证；建议先测试 initramfs，保留原有固件及配置备份。'
             echo
             echo '## Installed plugins'
@@ -272,4 +278,4 @@ jobs:
             cat plugins.txt
             echo '~~~'
           } > /tmp/notes.md
-          gh release create "F7005MV3-ZWRT-Momo-ZXSEC-TX-$GITHUB_RUN_ID" ./* --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease --latest=false --title "F7005MV3 ZWRT + Momo + ZXSEC TX" --notes-file /tmp/notes.md
+          gh release create "F7005MV3-ZWRT-Momo-ZXSEC-$GITHUB_RUN_ID" ./* --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease --latest=false --title "F7005MV3 ZWRT + Momo + ZXSEC" --notes-file /tmp/notes.md

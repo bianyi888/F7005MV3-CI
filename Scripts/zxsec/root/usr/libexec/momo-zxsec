@@ -12,6 +12,24 @@ RUN=/etc/momo/run
 STAGE=
 REPLACED=0
 BACKUP_READY=0
+MODE_FILE=/etc/momo/zxsec-mode
+MODE_CHANGED=0
+MODE_WAS_RUNNING=0
+OLD_MODE=1
+MODE_TMP=
+
+read_mode() {
+    value=$(cat "$MODE_FILE" 2>/dev/null || printf 1)
+    case "$value" in 0|1|tx) printf '%s\n' "$value";; *) printf '0\n';; esac
+}
+write_mode() {
+    case "$1" in 0|1|tx) ;; *) return 1;; esac
+    MODE_TMP=$(mktemp /etc/momo/.zxsec-mode.XXXXXX) || return 1
+    printf '%s\n' "$1" > "$MODE_TMP" || return 1
+    chmod 644 "$MODE_TMP" || return 1
+    mv -f "$MODE_TMP" "$MODE_FILE" || return 1
+    MODE_TMP=
+}
 
 write_status() {
     jq -n --arg state "$1" --arg message "$2" \
@@ -49,7 +67,19 @@ finish() {
     result=$?
     trap - EXIT HUP INT TERM
     if [ "$result" -ne 0 ]; then
-        if [ "$REPLACED" -eq 1 ] && [ "$BACKUP_READY" -eq 1 ]; then
+        if [ "$MODE_CHANGED" -eq 1 ]; then
+            echo 'Mode switch failed; restoring the original mode.'
+            [ -z "$MODE_TMP" ] || rm -f "$MODE_TMP"
+            if write_mode "$OLD_MODE"; then
+                if [ "$MODE_WAS_RUNNING" -eq 0 ] || { /etc/init.d/momo stop && /etc/init.d/momo start && healthy; }; then
+                    write_status error '模式切换失败，已恢复原模式。请查看日志。'
+                else
+                    write_status error '已恢复原模式配置，但 Momo 启动检查失败。请查看日志。'
+                fi
+            else
+                write_status error '模式切换失败，原模式恢复失败。请查看日志。'
+            fi
+        elif [ "$REPLACED" -eq 1 ] && [ "$BACKUP_READY" -eq 1 ]; then
             echo 'Update failed; restoring the original core.'
             /etc/init.d/momo stop || true
             if replace_core "$STAGE/original" && /etc/init.d/momo start && healthy; then
@@ -71,10 +101,39 @@ finish() {
             write_status error '操作未完成，内核未替换；请查看日志。'
         fi
     fi
+    [ -z "$MODE_TMP" ] || rm -f "$MODE_TMP"
     [ -z "$STAGE" ] || rm -rf "$STAGE"
     rm -f /usr/bin/.sing-box.zxsec-new
     rm -rf "$LOCK"
     exit "$result"
+}
+switch_mode() {
+    case "$1" in 0|1|tx) ;; *) exit 1;; esac
+    OLD_MODE=$(read_mode)
+    echo "Switch QUIC mode: $OLD_MODE -> $1"
+    if [ "$OLD_MODE" = "$1" ]; then
+        write_status success '当前已是该模式，无需重启。'
+        exit 0
+    fi
+    if running; then
+        MODE_WAS_RUNNING=1
+        [ -s "$RUN/config.json" ] || exit 1
+        "$CORE" -D "$RUN" check
+    fi
+    write_status running '正在保存 QUIC 加速模式……'
+    MODE_CHANGED=1
+    write_mode "$1"
+    if [ "$MODE_WAS_RUNNING" -eq 1 ]; then
+        write_status running '正在重启 Momo 并检查服务……'
+        /etc/init.d/momo stop
+        /etc/init.d/momo start
+        healthy
+        MODE_CHANGED=0
+        write_status success '加速模式已切换，Momo 启动检查通过。'
+    else
+        MODE_CHANGED=0
+        write_status success '加速模式已保存，下次启动 Momo 时生效。'
+    fi
 }
 worker() {
     trap finish EXIT
@@ -82,6 +141,10 @@ worker() {
     trap '' HUP
     trap 'exit 1' INT TERM
     mkdir -p "$STATE"
+    if [ "$1" = mode ]; then
+        switch_mode "$2"
+        exit 0
+    fi
     STAGE=$(mktemp -d "$STATE/.stage.XXXXXX")
     echo "Action: $1; requested release: $2"
     echo "Current: $(version_of "$CORE")"
@@ -165,13 +228,18 @@ case "${1:-status}" in
         PREVIOUS=''; [ ! -x "$STATE/previous" ] || PREVIOUS=$(version_of "$STATE/previous")
         jq --arg current "$(version_of "$CORE")" --arg previous "$PREVIOUS" \
             --arg log "$(tail -c 12000 "$LOG" 2>/dev/null || true)" --argjson busy "$BUSY" \
-            '. + {current:$current,previous:$previous,busy:$busy,log:$log}' "$STATUS"
+            --arg mode "$(read_mode)" \
+            '. + {current:$current,previous:$previous,busy:$busy,log:$log,mode:$mode}' "$STATUS"
         ;;
     start)
         ACTION=${2:-}; TAG=${3:-latest}
-        case "$ACTION" in update|rollback) ;; *) exit 1;; esac
-        case "$TAG" in *[!A-Za-z0-9.+_-]*) exit 1;; esac
-        case "$TAG" in latest) ;; *) echo "$TAG" | grep -Eq '^hy2-zxsec-exp[1-9][0-9]*$' || exit 1;; esac
+        case "$ACTION" in
+            mode) case "$TAG" in 0|1|tx) ;; *) exit 1;; esac;;
+            update|rollback)
+                case "$TAG" in *[!A-Za-z0-9.+_-]*) exit 1;; esac
+                case "$TAG" in latest) ;; *) echo "$TAG" | grep -Eq '^hy2-zxsec-exp[1-9][0-9]*$' || exit 1;; esac;;
+            *) exit 1;;
+        esac
         mkdir -p /var/lock /var/run /var/log
         if ! mkdir "$LOCK" 2>/dev/null; then echo '{"accepted":false,"message":"已有更新操作在进行，请稍后再试。"}'; exit 0; fi
         write_status running '正在准备内核操作……'
