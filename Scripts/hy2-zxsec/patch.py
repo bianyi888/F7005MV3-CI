@@ -46,7 +46,7 @@ func NewAESGCM(key []byte) (cipher.AEAD, error) {'''),
 # Leave QUIC initial/header protection, ChaCha20, packet-number nonce XOR,
 # TLS negotiation and FIPS-specific paths unchanged. Opt-in at runtime.
 edit(quic / "internal/handshake/cipher_suite.go", [
-    ('\t"crypto/cipher"\n', '\t"crypto/cipher"\n\t"os"\n\n\t"zte/zx279133sec"\n'),
+    ('\t"crypto/cipher"\n', '\t"crypto/cipher"\n\t"os"\n\t"sync"\n\n\t"zte/zx279133sec"\n'),
     ('''\taes, err := aes.NewCipher(key)
 \tif err != nil {
 \t\tpanic(err)
@@ -54,21 +54,56 @@ edit(quic / "internal/handshake/cipher_suite.go", [
 \taead, err := cipher.NewGCM(aes)
 \tif err != nil {
 \t\tpanic(err)
-\t}''', '''\tvar aead cipher.AEAD
-\tvar err error
-\tif os.Getenv("SINGBOX_QUIC_ZXSEC") == "1" {
-\t\taead, err = zx279133sec.NewQUICAESGCM(key)
-\t}
-\tif aead == nil || err != nil {
-\t\tblock, blockErr := aes.NewCipher(key)
-\t\tif blockErr != nil {
-\t\t\tpanic(blockErr)
+\t}''', '''\tblock, err := aes.NewCipher(key)
+\tif err != nil { panic(err) }
+\tsoftware, err := cipher.NewGCM(block)
+\tif err != nil { panic(err) }
+\tvar aead cipher.AEAD = software
+\tswitch os.Getenv("SINGBOX_QUIC_ZXSEC") {
+\tcase "1":
+\t\tif hw, hwErr := zx279133sec.NewQUICAESGCM(key); hwErr == nil && hw != nil {
+\t\t\taead = hw
 \t\t}
-\t\taead, err = cipher.NewGCM(block)
-\t}
-\tif err != nil {
-\t\tpanic(err)
+\tcase "tx":
+\t\taead = &quicTXOnlyAEAD{sw: software, key: append([]byte(nil), key...)}
 \t}'''),
 ])
 
-print("Patched QUIC AES-GCM and separate successful hardware counters.")
+# TX-only wrapper never calls the hardware constructor from Open. Read-key
+# objects consequently never consume SEC sessions. Use the standard AEAD for
+# authentication on RX; preserve exact in-place and nonce semantics.
+with (quic / "internal/handshake/cipher_suite.go").open("a") as f:
+    f.write('''
+
+// quicTXOnlyAEAD lazily allocates SEC exclusively on first Seal.
+type quicTXOnlyAEAD struct {
+    sw cipher.AEAD
+    key []byte
+    once sync.Once
+    tx cipher.AEAD
+}
+
+func (a *quicTXOnlyAEAD) NonceSize() int { return a.sw.NonceSize() }
+func (a *quicTXOnlyAEAD) Overhead() int { return a.sw.Overhead() }
+func (a *quicTXOnlyAEAD) Seal(dst, nonce, plaintext, aad []byte) []byte {
+    a.once.Do(func() {
+        defer func() { clear(a.key); a.key = nil }()
+        a.tx = a.sw
+        if hw, err := zx279133sec.NewQUICAESGCM(a.key); err == nil && hw != nil {
+            a.tx = hw
+        }
+    })
+    return a.tx.Seal(dst, nonce, plaintext, aad)
+}
+func (a *quicTXOnlyAEAD) Open(dst, nonce, ciphertext, aad []byte) ([]byte, error) {
+    return a.sw.Open(dst, nonce, ciphertext, aad)
+}
+// Close is called only once the caller has ceased using the AEAD.
+func (a *quicTXOnlyAEAD) Close() error {
+    a.once.Do(func() { clear(a.key); a.key = nil; a.tx = a.sw })
+    zx279133sec.CloseAEAD(a.tx)
+    return nil
+}
+''')
+
+print("Patched QUIC AES-GCM with opt-in TX-only mode and separate counters.")

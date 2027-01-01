@@ -15,7 +15,7 @@ import (
 // Cross-check exact QUIC nonce, AAD, ciphertext, authentication and in-place
 // operation against stdlib, both with and without the opt-in.
 func TestZXSECQUICInterop(t *testing.T) {
-    for _, flag := range []string{"0", "1"} {
+    for _, flag := range []string{"0", "1", "tx"} {
         t.Run("enabled="+flag, func(t *testing.T) {
             t.Setenv("SINGBOX_QUIC_ZXSEC", flag)
             for _, keySize := range []int{16, 32} {
@@ -84,4 +84,47 @@ func TestZXSECQUICRequireHardware(t *testing.T) {
     rx := after.RX.HWOps - before.RX.HWOps
     t.Logf("QUIC hardware successful tx=%d rx=%d",tx,rx)
     if tx == 0 || rx == 0 { t.Fatal("No physical SEC TX/RX use; software fallback is not a hardware pass") }
+}
+
+
+// Exercise Open before Seal and ensure the receiver never creates an SEC session.
+func TestZXSECQUICTXOnlyDirection(t *testing.T) {
+    t.Setenv("SINGBOX_QUIC_ZXSEC", "tx")
+    key := bytes.Repeat([]byte{0x59}, 16)
+    iv := bytes.Repeat([]byte{0x17}, 12)
+    pn := make([]byte, 8)
+    pn[7] = 1
+    block, err := aes.NewCipher(key)
+    if err != nil { t.Fatal(err) }
+    sw, err := cipher.NewGCM(block)
+    if err != nil { t.Fatal(err) }
+    nonce := bytes.Clone(iv)
+    nonce[11] ^= 1
+    payload := bytes.Repeat([]byte{0x28}, 1200)
+    aad := bytes.Repeat([]byte{0x33}, 23)
+    ct := sw.Seal(nil, nonce, payload, aad)
+    receiver := aeadAESGCMTLS13(key, iv)
+    r, ok := receiver.(*xorNonceAEAD).aead.(*quicTXOnlyAEAD)
+    if !ok { t.Fatal("TX-only mode not selected") }
+    defer r.Close()
+    before := zx279133sec.SnapshotTelemetry().QUICAESGCM
+    pt, err := receiver.Open(nil, pn, ct, aad)
+    if err != nil || !bytes.Equal(pt, payload) { t.Fatalf("software RX: %v", err) }
+    if r.tx != nil { t.Fatal("RX unexpectedly initialized hardware TX session") }
+
+    sender := aeadAESGCMTLS13(key, iv)
+    s := sender.(*xorNonceAEAD).aead.(*quicTXOnlyAEAD)
+    defer s.Close()
+    if got := sender.Seal(nil, pn, payload, aad); !bytes.Equal(got, ct) { t.Fatal("TX ciphertext mismatch") }
+    // Even a sender that has already used SEC must decrypt using software.
+    pt, err = sender.Open(nil, pn, ct, aad)
+    if err != nil || !bytes.Equal(pt, payload) { t.Fatalf("software RX after TX: %v", err) }
+    after := zx279133sec.SnapshotTelemetry().QUICAESGCM
+    tx := after.TX.HWOps - before.TX.HWOps
+    rx := after.RX.HWOps - before.RX.HWOps
+    t.Logf("TX-only hardware successful tx=%d rx=%d", tx, rx)
+    if rx != 0 { t.Fatal("TX-only mode performed hardware RX") }
+    if os.Getenv("QUIC_ZXSEC_REQUIRE_HW") == "1" && tx != 1 {
+        t.Fatal("expected one successful hardware TX operation")
+    }
 }

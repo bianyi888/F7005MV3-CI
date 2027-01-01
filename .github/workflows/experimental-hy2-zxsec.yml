@@ -22,7 +22,7 @@ jobs:
       SLIM_TAGS: with_quic,with_utls,with_clash_api,with_zxsec_slim,badlinkname,tfogo_checklinkname0
       CORE_COMMIT: c07be6ae6f01d985999e50d64c285a4f0737c0b6
       QUIC_COMMIT: 5f9a516e5bde051d5d9f3e41e4b99c21621af060
-      VERSION: 1.14.12-zxsec-hy2.exp1
+      VERSION: 1.14.12-zxsec-hy2.exp2
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -86,3 +86,27 @@ jobs:
           path: candidate/
           if-no-files-found: error
           retention-days: 14
+
+  publish-test:
+    if: github.ref == 'refs/heads/experimental/hy2-zxsec'
+    needs: candidate
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: f7005mv3-hy2-zxsec-candidate
+          path: candidate
+      - name: Publish verified experimental download (non-latest)
+        run: |
+          set -euo pipefail
+          (cd candidate && sha256sum -c SHA256SUMS)
+          grep -Fx 'version=1.14.12-zxsec-hy2.exp2' candidate/source.txt
+          tar -C candidate -czf hy2-zxsec.tar.gz .
+          sha256sum hy2-zxsec.tar.gz > hy2-zxsec.tar.gz.sha256
+          gh release create hy2-zxsec-exp2 hy2-zxsec.tar.gz hy2-zxsec.tar.gz.sha256 --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease --latest=false --title "HY2 ZXSEC TX-only experimental test core (ARM64)" --notes "CI-tested experimental core only. SINGBOX_QUIC_ZXSEC=tx enables hardware TX and software RX; 0 is software and 1 is full hardware. Physical verification required. Do not overwrite production core."
