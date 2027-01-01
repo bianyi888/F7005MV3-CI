@@ -1,0 +1,88 @@
+name: Experimental HY2 ZXSEC candidate
+
+on:
+  push:
+    branches: ['experimental/hy2-zxsec']
+    paths: ['.github/workflows/experimental-hy2-zxsec.yml', 'Scripts/hy2-zxsec/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: experimental-hy2-zxsec
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GOTOOLCHAIN: local
+      SLIM_TAGS: with_quic,with_utls,with_clash_api,with_zxsec_slim,badlinkname,tfogo_checklinkname0
+      CORE_COMMIT: c07be6ae6f01d985999e50d64c285a4f0737c0b6
+      QUIC_COMMIT: 5f9a516e5bde051d5d9f3e41e4b99c21621af060
+      VERSION: 1.14.12-zxsec-hy2.exp1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Fetch exact source and apply fail-closed patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.14.12-zxsec.2 https://github.com/trouvai11e/sing-box-zte.git core
+          git clone --depth 1 --branch v0.61.0-sing-box-mod.16 https://github.com/SagerNet/quic-go.git quic
+          test "$(git -C core rev-parse HEAD)" = "$CORE_COMMIT"
+          test "$(git -C quic rev-parse HEAD)" = "$QUIC_COMMIT"
+          python3 Scripts/hy2-zxsec/patch.py core quic
+          cp Scripts/hy2-zxsec/quic_test.go quic/internal/handshake/zxsec_quic_test.go
+          gofmt -w core/third_party/go-zx279133-sec/{stats,sec_linux,sec_other}.go quic/internal/handshake/{cipher_suite,zxsec_quic_test}.go
+          (cd quic && go mod edit -require=zte/zx279133sec@v0.0.0 -replace=zte/zx279133sec=../core/third_party/go-zx279133-sec)
+          (cd core && go mod edit -replace=github.com/sagernet/quic-go=../quic)
+          git -C core diff --check
+          git -C quic diff --check
+      - name: SDK tests and QUIC interoperability / tamper rejection
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd core/third_party/go-zx279133-sec && go test -race -count=1 ./...)
+          (cd quic && go test -count=1 ./internal/handshake)
+          (cd quic && go test -race -count=1 ./internal/handshake -run '^TestZXSECQUIC')
+      - name: Check slim registry and Momo-style profile schema
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd core
+          flags="$(tr '\n' ' ' < release/LDFLAGS)"
+          PRISM_VERIFY_JSON="$GITHUB_WORKSPACE/Scripts/hy2-zxsec/momo-smoke.json" go test -count=1 -tags "$SLIM_TAGS" -ldflags "-checklinkname=0 $flags" ./include -run '^TestZXSecSlim'
+      - name: Build static candidate and ARM64 physical SEC self-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/candidate"
+          cd quic
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c -o "$GITHUB_WORKSPACE/candidate/quic-zxsec-selftest" ./internal/handshake
+          cd ../core
+          flags="$(tr '\n' ' ' < release/LDFLAGS)"
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -tags "$SLIM_TAGS" \
+            -ldflags "-s -w -buildid= $flags -X github.com/sagernet/sing-box/constant.Version=$VERSION" \
+            -o "$GITHUB_WORKSPACE/candidate/sing-box" ./cmd/sing-box
+          cd "$GITHUB_WORKSPACE/candidate"
+          for f in sing-box quic-zxsec-selftest; do
+            readelf -h "$f" | grep 'Machine:.*AArch64'
+            readelf -l "$f" > "$f.headers"
+            if grep -q INTERP "$f.headers"; then echo "Unexpected ELF interpreter"; exit 1; fi
+            rm "$f.headers"
+          done
+          printf 'core=%s\nquic=%s\nversion=%s\n' "$CORE_COMMIT" "$QUIC_COMMIT" "$VERSION" > source.txt
+          cp "$GITHUB_WORKSPACE/Scripts/hy2-zxsec/README.md" README.md
+          sha256sum sing-box quic-zxsec-selftest source.txt README.md > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: f7005mv3-hy2-zxsec-candidate
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 14
