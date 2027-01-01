@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/build-stock-momo.yml'
+      - 'Scripts/official/**'
 
 permissions:
   contents: read
@@ -19,6 +20,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
+      - name: Checkout firmware CI and updater
+        uses: actions/checkout@v4
+
       - name: Free runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
@@ -40,9 +44,9 @@ jobs:
             autoconf automake autopoint intltool texinfo squashfs-tools \
             bzip2 gperf help2man
 
-      - name: Clone unchanged upstream ZWRT next
+      - name: Clone latest unchanged upstream ZWRT master
         run: |
-          git clone --single-branch --branch next https://github.com/fxfall/ZWRT.git zwrt
+          git clone --single-branch --branch master https://github.com/fxfall/ZWRT.git zwrt
           git -C zwrt rev-parse HEAD | tee zwrt-source.txt
           git -C zwrt diff --exit-code HEAD --
           grep -q '^TARGET_DEVICES += zte_f7005mv3$' zwrt/target/linux/zte/image/pon-onus.mk
@@ -76,9 +80,12 @@ jobs:
           CONFIG_PACKAGE_luci-app-momo=y
           CONFIG_PACKAGE_luci-i18n-momo-zh-cn=y
           CONFIG_PACKAGE_sing-box=y
+          CONFIG_PACKAGE_jq=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_ca-bundle=y
           EOF
           make defconfig
-          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box kmod-zte-npu kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon; do
+          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box jq curl ca-bundle kmod-nnp nnp-firmware zte-core kmod-nf-flow kmod-nft-offload npu-qos luci-app-zte-sqm zx-sec-ctl libopenssl-devcrypto kmod-tls zte-pon-tools luci-app-zte-pon; do
             grep -Fx "CONFIG_PACKAGE_${p}=y" .config
           done
           for p in luci-app-prism ttyd luci-app-ttyd; do
@@ -135,6 +142,13 @@ jobs:
           jq -n --arg version "$version" --arg asset "$name" --arg digest "$digest" --arg binary_sha256 "$binary_sha" \
             '{source:"SagerNet/sing-box",version:$version,arch:"arm64",asset:$asset,digest:$digest,binary_sha256:$binary_sha256}' > ../sing-box-release.json
           printf '%s\n' "$version" | tee ../sing-box-version.txt
+          # Embed the official-only updater, authenticated LuCI RPC and release metadata.
+          cp -a "$GITHUB_WORKSPACE/Scripts/official/root/." files/
+          for script in files/usr/libexec/momo-official files/usr/libexec/momo-official-download files/usr/libexec/rpcd/momo.official; do
+            sh -n "$script"
+            chmod 755 "$script"
+          done
+          install -Dm600 ../sing-box-release.json files/etc/momo/official-core/current.json
           # The image overlay is untracked; no upstream source is patched.
           git diff --exit-code HEAD --
 
@@ -162,7 +176,7 @@ jobs:
           test "${#images[@]}" -eq 1 && test -s "${images[0]}"
           test "${#ram[@]}" -eq 1 && test -s "${ram[0]}"
           test "${#manifests[@]}" -eq 1
-          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box kmod-zte-npu kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon; do
+          for p in momo luci-app-momo luci-i18n-momo-zh-cn sing-box jq curl ca-bundle kmod-nnp nnp-firmware zte-core kmod-nf-flow kmod-nft-offload npu-qos luci-app-zte-sqm zx-sec-ctl libopenssl-devcrypto kmod-tls zte-pon-tools luci-app-zte-pon; do
             grep -E "^${p}([[:space:]]|$)" "${manifests[0]}"
           done
           # Validate the actual flashed rootfs, not only the selected package list.
@@ -174,9 +188,15 @@ jobs:
           expected=$(jq -er '.binary_sha256' "$GITHUB_WORKSPACE/sing-box-release.json")
           actual=$(unsquashfs -cat "$rootfs" usr/bin/sing-box | sha256sum | cut -d ' ' -f 1)
           test "$expected" = "$actual"
+          for f in usr/libexec/momo-official usr/libexec/momo-official-download usr/libexec/rpcd/momo.official usr/share/luci/menu.d/luci-app-momo-official.json usr/share/rpcd/acl.d/luci-app-momo-official.json www/luci-static/resources/view/momo/official.js; do
+            unsquashfs -cat "$rootfs" "$f" | cmp - "$GITHUB_WORKSPACE/Scripts/official/root/$f"
+          done
+          unsquashfs -cat "$rootfs" etc/momo/official-core/current.json | cmp - "$GITHUB_WORKSPACE/sing-box-release.json"
+          if unsquashfs -ls "$rootfs" | grep -q "momo-refind"; then echo "Unexpected legacy updater"; exit 1; fi
           mkdir -p "$GITHUB_WORKSPACE/stock-firmware"
           cp "${images[0]}" "${ram[0]}" "${manifests[0]}" "$GITHUB_WORKSPACE/stock-firmware/"
           cd "$GITHUB_WORKSPACE/stock-firmware"
+          printf "%s\n" "SagerNet/sing-box official updater verified in rootfs" > official-updater.txt
           sha256sum *.bin *.itb > SHA256SUMS
           cp ../firmware.config ../zwrt-source.txt ../feed-revisions.txt ../firmware-revision.txt ../momo-source.txt ../sing-box-feed-version.txt ../sing-box-release.json ../sing-box-version.txt .
 

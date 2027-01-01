@@ -1,0 +1,7 @@
+{
+  "luci-app-momo-official": {
+    "description": "Manage the 官方 sing-box core used by momo",
+    "read": { "ubus": { "momo.official": ["status"] } },
+    "write": { "ubus": { "momo.official": ["start"] } }
+  }
+}
