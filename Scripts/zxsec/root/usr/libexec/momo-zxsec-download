@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+umask 077
+REPO=bianyi888/F7005MV3-CI
+TAG=$1
+ARCH=$2
+DEST=$3
+[ "$ARCH" = arm64 ] || exit 1
+for tool in curl jq sha256sum tar; do command -v "$tool" >/dev/null || exit 1; done
+mkdir -p "$DEST"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 1' HUP INT TERM
+fetch() {
+    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --max-time 300 --retry 2 "$1" -o "$2"
+}
+if [ "$TAG" = latest ]; then
+    fetch "https://api.github.com/repos/$REPO/releases?per_page=100" "$WORK/releases.json"
+    jq -er '.[] | select(.draft == false and .prerelease == true) | .tag_name' "$WORK/releases.json" > "$WORK/tags"
+    TAG=$(grep -E '^hy2-zxsec-exp[1-9][0-9]*$' "$WORK/tags" | awk -F'exp' '$2+0>m {m=$2+0;t=$0} END{print t}')
+fi
+echo "$TAG" | grep -Eq '^hy2-zxsec-exp[1-9][0-9]*$' || exit 1
+[ "${TAG#hy2-zxsec-exp}" -ge 2 ] || exit 1
+fetch "https://api.github.com/repos/$REPO/releases/tags/$TAG" "$WORK/release.json"
+jq -e --arg tag "$TAG" '.draft == false and .prerelease == true and .tag_name == $tag' "$WORK/release.json" >/dev/null
+NAME=hy2-zxsec.tar.gz
+jq -e --arg name "$NAME" '[.assets[] | select(.name == $name)] | length == 1' "$WORK/release.json" >/dev/null
+jq --arg name "$NAME" '.assets[] | select(.name == $name)' "$WORK/release.json" > "$WORK/asset.json"
+URL=$(jq -er '.browser_download_url' "$WORK/asset.json")
+[ "$URL" = "https://github.com/$REPO/releases/download/$TAG/$NAME" ]
+DIGEST=$(jq -er '.digest | strings' "$WORK/asset.json")
+case "$DIGEST" in sha256:*) ;; *) exit 1;; esac
+HASH=${DIGEST#sha256:}
+[ "${#HASH}" -eq 64 ] || exit 1
+case "$HASH" in *[!0123456789abcdef]*) exit 1;; esac
+fetch "$URL" "$WORK/core.tar.gz"
+printf '%s  %s\n' "$HASH" "$WORK/core.tar.gz" | sha256sum -c -
+tar -tzf "$WORK/core.tar.gz" > "$WORK/members"
+for member in sing-box source.txt SHA256SUMS; do
+    [ "$(grep -cFx "./$member" "$WORK/members")" -eq 1 ] || exit 1
+    tar -xzOf "$WORK/core.tar.gz" "./$member" > "$WORK/$member"
+done
+VERSION=$(sed -n 's/^version=//p' "$WORK/source.txt")
+echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-zxsec-hy2\.exp[1-9][0-9]*$' || exit 1
+[ "${VERSION##*.}" = "${TAG#hy2-zxsec-}" ] || exit 1
+BINARY_SHA=$(sha256sum "$WORK/sing-box" | cut -d ' ' -f 1)
+[ "$(awk '$2=="sing-box" {print $1}' "$WORK/SHA256SUMS")" = "$BINARY_SHA" ] || exit 1
+chmod 755 "$WORK/sing-box"
+jq -n --arg version "$VERSION" --arg tag "$TAG" --arg arch "$ARCH" --arg asset "$NAME" \
+    --arg digest "$DIGEST" --arg binary_sha256 "$BINARY_SHA" \
+    '{version:$version,tag:$tag,arch:$arch,asset:$asset,digest:$digest,binary_sha256:$binary_sha256,source:"bianyi888/F7005MV3-CI",mode:"tx"}' > "$WORK/release-meta.json"
+mv "$WORK/sing-box" "$DEST/sing-box"
+mv "$WORK/release-meta.json" "$DEST/release-meta.json"
+echo "Verified $VERSION ($ARCH, ZXSEC)"

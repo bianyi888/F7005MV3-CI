@@ -1,0 +1,7 @@
+{
+  "luci-app-momo-zxsec": {
+    "description": "Manage the ZXSEC sing-box core used by momo",
+    "read": { "ubus": { "momo.zxsec": ["status"] } },
+    "write": { "ubus": { "momo.zxsec": ["start"] } }
+  }
+}
