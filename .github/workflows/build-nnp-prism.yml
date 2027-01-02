@@ -1,0 +1,168 @@
+name: F7005MV3 - ZWRT-Mod NNP + Prism
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-nnp-prism.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: f7005mv3-nnp-prism
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      SOURCE_SHA: 75059393f5a6f30ed5b63a277d812004f798149c
+    steps:
+      - name: Install prerequisites
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bc bzip2 clang cmake cpio curl device-tree-compiler fastjar file flex g++-multilib gawk gcc-multilib gettext git gperf help2man intltool jq lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp-dev libgnutls28-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf python3 python3-dev python3-docutils python3-ply python3-pyelftools python3-setuptools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo unzip wget xmlto xxd xz-utils zlib1g-dev zstd
+          df -h
+
+      - name: Check out pinned ZWRT-Mod NNP source
+        run: |
+          git clone --single-branch --branch master --filter=blob:none https://github.com/vhu231/ZWRT-Mod.git zwrt
+          git -C zwrt checkout --detach "$SOURCE_SHA"
+          test "$(git -C zwrt rev-parse HEAD)" = "$SOURCE_SHA"
+          test -f zwrt/package/kernel/nnp/Makefile
+          test -f zwrt/package/firmware/zte/LICENSE.nnp-firmware
+          grep -Fx 'TARGET_DEVICES += zte_f7005mv3' zwrt/target/linux/zte/image/pon-onus.mk
+          git -C zwrt rev-parse HEAD > source.txt
+
+      - name: Configure native F7005MV3 router plus Prism
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_luci-app-prism=y
+          CONFIG_PACKAGE_kmod-nnp=y
+          CONFIG_PACKAGE_nnp-firmware=y
+          CONFIG_PACKAGE_zte-pon-tools=y
+          CONFIG_PACKAGE_luci-app-zte-pon=y
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          # CONFIG_ZTE_F7005MV3_LITE is not set
+          # CONFIG_PACKAGE_luci-app-fwupdate is not set
+          # CONFIG_PACKAGE_fwupdate is not set
+          EOF
+          make RECURSIVE_DEP_IS_ERROR=1 defconfig
+          grep -Fx CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y .config
+          for p in luci-app-prism kmod-nnp nnp-firmware zte-pon-tools luci-app-zte-pon luci-app-ttyd; do
+            grep -Fx "CONFIG_PACKAGE_${p}=y" .config
+          done
+          if grep -Eq '^CONFIG_PACKAGE_(kmod-zte-(npu|npu-pon|fnoffload|direct-ge)|luci-app-momo|momo|fwupdate|luci-app-fwupdate)=[ym]$|^CONFIG_ZTE_F7005MV3_LITE=y$' .config; then
+            echo 'Unexpected legacy datapath, foreign updater or proxy package'; exit 1
+          fi
+          cp .config ../firmware.config
+          for feed in feeds/*; do
+            if [ -e "$feed/.git" ]; then printf '%s %s\n' "$feed" "$(git -C "$feed" rev-parse HEAD)"; fi
+          done > ../feed-revisions.txt
+          python3 scripts/zwrt-security-check.py --report tmp/security-check.txt --modules
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          for i in 1 2 3; do
+            if make download -j8 BUILD_LOG=1 2>&1 | tee ../download.log; then
+              if ! grep -Eq 'ERROR: .* failed to build' ../download.log; then exit 0; fi
+            fi
+            sleep 15
+          done
+          exit 1
+
+      - name: Compile firmware
+        working-directory: zwrt
+        run: |
+          make -j$(nproc) V=s > ../build.log 2>&1 || {
+            tail -n 100 ../build.log
+            make -j1 V=s 2>&1 | tee ../build-serial.log
+          }
+
+      - name: Verify F7005MV3 image, NNP microcode and Prism
+        working-directory: zwrt
+        run: |
+          shopt -s nullglob
+          bin=bin/targets/zte/zx279133
+          images=("$bin"/*-zte_f7005mv3-squashfs-sysupgrade.bin)
+          manifests=("$bin"/*-zte_f7005mv3.manifest)
+          test "${#images[@]}" -eq 1 && test -s "${images[0]}"
+          test "${#manifests[@]}" -eq 1 && test -s "${manifests[0]}"
+          for p in luci-app-prism kmod-nnp nnp-firmware zte-pon-tools luci-app-zte-pon luci-app-ttyd; do
+            grep -E "^${p}([[:space:]]|$)" "${manifests[0]}"
+          done
+          if grep -Eq '^(kmod-zte-(npu|npu-pon|fnoffload|direct-ge)|luci-app-momo|momo|fwupdate|luci-app-fwupdate)[[:space:]]' "${manifests[0]}"; then exit 1; fi
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          tar -tf "${images[0]}" > "$work/members"
+          kernel=$(grep -E '(^|/)kernel$' "$work/members")
+          root=$(grep -E '(^|/)root$' "$work/members")
+          tar -xOf "${images[0]}" "$kernel" > "$work/kernel"
+          test "$(stat -c %s "$work/kernel")" -le 16777216
+          tar -xOf "${images[0]}" "$root" > "$work/rootfs"
+          unsquashfs -d "$work/root" "$work/rootfs" >/dev/null
+          test -n "$(find "$work/root/lib/modules" -name 'nnp.ko*' -print -quit)"
+          cmp package/fxfall/luci-app-prism/root/etc/config/prism "$work/root/etc/config/prism"
+          cmp package/firmware/zte/LICENSE.nnp-firmware "$work/root/lib/firmware/nnp/LICENSE.nnp-firmware"
+          cmp package/firmware/zte/files/nnp/SHA256SUMS "$work/root/lib/firmware/nnp/SHA256SUMS"
+          (cd "$work/root/lib/firmware/nnp" && sha256sum -c SHA256SUMS)
+          out="$GITHUB_WORKSPACE/nnp-firmware"
+          mkdir -p "$out"
+          cp "${images[0]}" "$out/zwrt-zte-zx279133-zte_f7005mv3-full-squashfs-sysupgrade-nnp.bin"
+          cp "${manifests[0]}" "$out/f7005mv3.manifest"
+          cp package/firmware/zte/LICENSE.nnp-firmware "$out/"
+          cp ../firmware.config ../source.txt ../feed-revisions.txt "$out/"
+          cp tmp/security-check.txt "$out/" 
+          (cd "$out" && sha256sum -- * > SHA256SUMS)
+
+      - name: Upload verified build
+        uses: actions/upload-artifact@v4
+        with:
+          name: F7005MV3-NNP-Prism
+          path: nnp-firmware/
+          if-no-files-found: error
+
+      - name: Publish separate experimental release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="nnp-prism-$(date -u +%Y%m%d)-${SOURCE_SHA:0:10}-${GITHUB_RUN_NUMBER}"
+          cat > release.md <<EOF
+          ## F7005MV3 · ZWRT-Mod NNP + Prism (测试版)
+          - 源码：https://github.com/vhu231/ZWRT-Mod/commit/$SOURCE_SHA
+          - 仅限移动版 F7005MV3 (zte,f7005mv3)，传统 16 MiB kernel + 233 MiB UBI 布局。
+          - 原生 Prism（保持源代码默认设置，首次从界面下载代理内核）、NNP 驱动与原样微码、PON 工具、原生硬件加速、TTYD。
+          - 不含 Momo，不混装旧 ZFP 驱动；不配置其他仓库的固件 OTA。
+          - CI 已检查配置、固件清单、根文件系统、微码校验及内核大小；尚无本机启动、PON、硬件转发或代理实机验收。
+          - 不从原厂或旧 ZFP 直接 OTA；先核对分区、备份光猫参数与恢复方式，并执行 sysupgrade -T 预检。不同架构不得直接保留旧配置。
+          - 保持已有 Momo 正式 Release 不变。
+          EOF
+          printf '\n### 实际内置软件包\n\n```text\n' >> release.md
+          grep -E '^(luci-app-|kmod-nnp|nnp-firmware|zte-pon-tools|kernel[[:space:]])' nnp-firmware/f7005mv3.manifest >> release.md
+          printf '```\n\n完整清单见附件 f7005mv3.manifest。\n' >> release.md
+          gh release create "$tag" nnp-firmware/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "F7005MV3 NNP + Prism · 测试版" --notes-file release.md --prerelease --latest=false
+
+      - name: Save build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nnp-prism-diagnostics
+          path: |
+            build*.log
+            download.log
+            firmware.config
+            source.txt
+            feed-revisions.txt
+            zwrt/tmp/security-check.txt
+          if-no-files-found: ignore
