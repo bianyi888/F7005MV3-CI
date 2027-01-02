@@ -117,7 +117,8 @@ jobs:
           tar -xOf "${images[0]}" "$kernel" > "$work/kernel"
           test "$(stat -c %s "$work/kernel")" -le 16777216
           tar -xOf "${images[0]}" "$root" > "$work/rootfs"
-          unsquashfs -d "$work/root" "$work/rootfs" >/dev/null
+          # Extract only the verification paths, not /dev device nodes (requires root).
+          unsquashfs -d "$work/root" "$work/rootfs" lib/modules etc/config/prism lib/firmware/nnp >/dev/null
           test -n "$(find "$work/root/lib/modules" -name 'nnp.ko*' -print -quit)"
           cmp package/fxfall/luci-app-prism/root/etc/config/prism "$work/root/etc/config/prism"
           cmp package/firmware/zte/LICENSE.nnp-firmware "$work/root/lib/firmware/nnp/LICENSE.nnp-firmware"
@@ -131,6 +132,7 @@ jobs:
           cp ../firmware.config ../source.txt ../feed-revisions.txt "$out/"
           cp tmp/security-check.txt "$out/"
           cp scripts/zwrt-security-exceptions.txt "$out/"
+          { printf "Source: %s\n" "$SOURCE_SHA"; grep -E "^(kernel|kmod-nnp|nnp-firmware|luci-app-prism|zte-pon-tools|luci-app-zte-pon|luci-app-ttyd)[[:space:]]" "$out/f7005mv3.manifest"; printf "%s\n" "Verified: device profile, kernel size, rootfs Prism and NNP microcode; real-device testing pending."; } > "$out/build-info.txt"
           (cd "$out" && sha256sum -- * > SHA256SUMS)
 
       - name: Upload verified build
