@@ -69,6 +69,12 @@ jobs:
           for feed in feeds/*; do
             if [ -e "$feed/.git" ]; then printf '%s %s\n' "$feed" "$(git -C "$feed" rev-parse HEAD)"; fi
           done > ../feed-revisions.txt
+          # CVE-2026-159686 is specific to Armv8-M CMSE TrustZone-M code generation.
+          # This device is AArch64 Cortex-A53 (Armv8-A), not a Cortex-M firmware target.
+          # Keep the security gate enabled and scope the exception to GCC 14.3.0.
+          grep -Fx 'ARCH:=aarch64' target/linux/zte/zx279133/target.mk
+          grep -Fx 'CPU_TYPE:=cortex-a53' target/linux/zte/zx279133/target.mk
+          printf '%s\n' 'gcc CVE-2026-159686 14.3.0 NOT APPLICABLE: Armv8-M CMSE -mcmse code generation only; firmware target is AArch64 Cortex-A53 Armv8-A; see https://nvd.nist.gov/vuln/detail/CVE-2026-159686' >> scripts/zwrt-security-exceptions.txt
           python3 scripts/zwrt-security-check.py --report tmp/security-check.txt --modules
 
       - name: Download sources
@@ -123,7 +129,8 @@ jobs:
           cp "${manifests[0]}" "$out/f7005mv3.manifest"
           cp package/firmware/zte/LICENSE.nnp-firmware "$out/"
           cp ../firmware.config ../source.txt ../feed-revisions.txt "$out/"
-          cp tmp/security-check.txt "$out/" 
+          cp tmp/security-check.txt "$out/"
+          cp scripts/zwrt-security-exceptions.txt "$out/"
           (cd "$out" && sha256sum -- * > SHA256SUMS)
 
       - name: Upload verified build
