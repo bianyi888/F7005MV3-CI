@@ -47,8 +47,15 @@ jobs:
           # Give that publisher time to start; never delete its input while active.
           cutoff=$(date -u -d '30 minutes ago' +%Y-%m-%dT%H:%M:%SZ)
           publisher_active=$(jq -r 'any(.[]; (.path | split("@")[0]) == ".github/workflows/publish-stock.yml" and .status != "completed")' runs.json)
-          jq -r --arg current "$CURRENT_ID" '
-            .[] | select(.status == "completed" and (.id|tostring) != $current) | .id
+          # Keep the newest unsuccessful NNP-Prism run until its logs can be
+          # diagnosed and a replacement run is started; old runs are still cleaned.
+          protected=$(jq -r '
+            [.[] | select((.path | split("@")[0]) == ".github/workflows/build-nnp-prism.yml")]
+            | sort_by(.created_at) | last
+            | if . != null and .status == "completed" and .conclusion != "success" then (.id|tostring) else "" end
+          ' runs.json)
+          jq -r --arg current "$CURRENT_ID" --arg protected "$protected" '
+            .[] | select(.status == "completed" and (.id|tostring) != $current and (.id|tostring) != $protected) | .id
           ' runs.json | sort -u > delete-ids.txt
           failures=0
           while IFS= read -r id; do
